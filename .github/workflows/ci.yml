@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Emacs and X virtual framebuffer
+        run: |
+          sudo apt-get update
+          packages="emacs-nox xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1 libgl1 libnss3 libgbm1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2"
+          if apt-cache show libasound2t64 >/dev/null 2>&1; then
+            packages="$packages libasound2t64"
+          else
+            packages="$packages libasound2"
+          fi
+          sudo apt-get install -y --no-install-recommends $packages
+
+      - name: Install Anki
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "anki==26.11" "aqt==26.11"
+
+      - name: Unit tests
+        run: make test
+
+      - name: Byte compile
+        run: make compile
+
+      - name: Integration test with Anki and AnkiConnect
+        run: make integration
+        env:
+          EMACS_ANKI_TEST_PORT: "8765"

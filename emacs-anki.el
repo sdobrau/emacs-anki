@@ -1,254 +1,803 @@
-;;; emacs-anki.el --- Review Anki cards in an Emacs child frame -*- lexical-binding: t; -*-
+;;; emacs-anki.el --- Review Anki cards from Emacs -*- lexical-binding: t; -*-
 
-;; Version: 0.6.1
+;; Copyright (C) 2026
+
+;; Author: sdobrau
+;; Version: 1.0.0
 ;; Package-Requires: ((emacs "27.1"))
-;; Keywords: convenience, education
+;; Keywords: tools, convenience
 ;; SPDX-License-Identifier: MIT
+
+;; This file is not part of GNU Emacs.
 
 ;;; Commentary:
 
-;; This package is the Emacs half of a tiny Anki review bridge.  The Python
-;; program `emacs_anki.py' talks to AnkiConnect, and this file periodically
-;; opens a child frame near point in graphical Emacs, or shows the card in the
-;; echo area in terminal Emacs.  Press SPC to reveal the answer, 1 for Again,
-;; 3 for Good, and q to dismiss the review.
+;; A self-contained Anki review package that talks to AnkiConnect directly.
+;; It includes the review buffer, the periodic side-window timer, the old
+;; option/command aliases, and no Python helper.
 ;;
-;; Anki must be running with the AnkiConnect add-on installed.  The default
-;; deck is "Default"; customize `emacs-anki-deck' to change it.
-;;
-;; Enable the timer with:
+;; Install AnkiConnect in Anki, then:
 ;;
 ;;   (require 'emacs-anki)
-;;   (emacs-anki-mode 1)
+;;   (setq emacs-anki-deck "Japanese")   ; optional; nil reviews all decks
+;;   (emacs-anki-timer-mode 1)           ; pop up every interval
+;;   M-x emacs-anki-now                  ; pop up immediately
+;;   M-x emacs-anki-start                ; full dedicated review buffer
 ;;
-;; Use `M-x emacs-anki-review-now' to start a review immediately.
+;; Press 1/2/3/4 to rate the card Again/Hard/Good/Easy.  SPC reveals the
+;; answer first if you want to see it.  The queue is refreshed with g and
+;; the review is closed with q.
 
 ;;; Code:
 
+(require 'button)
 (require 'json)
-(require 'nadvice)
 (require 'seq)
+(require 'shr)
 (require 'subr-x)
-
-(defvar emacs-anki--directory
-  (file-name-directory
-   (or load-file-name buffer-file-name
-       (expand-file-name "emacs-anki.el")))
-  "Directory containing this package and the Python bridge.")
+(require 'url)
 
 (defgroup emacs-anki nil
-  "Review Anki cards from Emacs."
-  :group 'applications
+  "Review Anki cards from Emacs with AnkiConnect."
+  :group 'tools
   :prefix "emacs-anki-")
 
-(defcustom emacs-anki-python-file
-  (expand-file-name "emacs_anki.py" emacs-anki--directory)
-  "Path to the `emacs_anki.py' helper program."
-  :type 'file
-  :group 'emacs-anki)
+;; Keep the older option names working.  These aliases are declared before the
+;; real variables so the byte compiler sees their relationship.
+(defvaralias 'emacs-anki-key 'emacs-anki-api-key)
+(defvaralias 'emacs-anki-connect-timeout 'emacs-anki-timeout)
+(defvaralias 'emacs-anki-interval 'emacs-anki-timer-interval)
+(defvaralias 'emacs-anki-frame-width 'emacs-anki-side-window-width)
+(defvaralias 'emacs-anki-side 'emacs-anki-side-window-side)
+(defvaralias 'emacs-anki-frame-max-height 'emacs-anki-side-window-height)
+(defvaralias 'emacs-anki-mode 'emacs-anki-timer-mode)
 
-(defcustom emacs-anki-python-command "python3"
-  "Python interpreter used to run `emacs-anki-python-file'."
-  :type 'string
-  :group 'emacs-anki)
-
-(defcustom emacs-anki-deck "Default"
-  "Anki deck to review.
-
-Subdecks are included when Anki's review queue includes them."
-  :type 'string
-  :group 'emacs-anki)
-
-(defun emacs-anki--set-interval (symbol value)
-  "Set SYMBOL to VALUE and restart the review timer if the mode is active."
-  (set-default symbol value)
-  (when (and (boundp 'emacs-anki-mode) emacs-anki-mode)
-    (emacs-anki--start-timer)))
-
-(defcustom emacs-anki-interval 15
-  "Minutes between automatic review popups.
-
-The timer is only started while `emacs-anki-mode' is enabled."
-  :type 'number
-  :set #'emacs-anki--set-interval
-  :group 'emacs-anki)
-
-(defcustom emacs-anki-close-after-timer-review t
-  "Whether a timer-opened popup closes after a single review.
-
-When non-nil, answering a card that appeared because the timer fired closes
-the popup, even if more cards are due.  A manually opened review keeps showing
-the next card.  Set this to nil to let both kinds of popup continue through the
-queue."
-  :type 'boolean
-  :group 'emacs-anki)
+;; The old Python bridge settings are kept as inert variables so existing
+;; configurations do not fail with `void-variable'.  The review library talks
+;; to AnkiConnect directly and does not manage audio or child frames.
+(defvar emacs-anki-python-file nil
+  "Obsolete.  `emacs-anki' talks to AnkiConnect without a Python helper.")
+(defvar emacs-anki-python-command "python3"
+  "Obsolete.  `emacs-anki' talks to AnkiConnect without a Python helper.")
+(defvar emacs-anki-mute-audio nil
+  "Obsolete.  Audio is controlled by Anki, not by this package.")
+(defvar emacs-anki-frame-min-height nil
+  "Obsolete.  Side windows are sized by `emacs-anki-side-window-height'.")
+(defvar emacs-anki-close-on-focus-loss nil
+  "Obsolete.  Reviews are closed explicitly or by the timer policy.")
+(make-obsolete-variable 'emacs-anki-python-file
+                        "emacs-anki needs no Python helper" "1.0.0")
+(make-obsolete-variable 'emacs-anki-python-command
+                        "emacs-anki needs no Python helper" "1.0.0")
+(make-obsolete-variable 'emacs-anki-mute-audio
+                        "emacs-anki does not change Anki's audio settings"
+                        "1.0.0")
 
 (defcustom emacs-anki-url "http://127.0.0.1:8765"
-  "AnkiConnect URL."
-  :type 'string
-  :group 'emacs-anki)
+  "Base URL of the AnkiConnect HTTP endpoint."
+  :type 'string)
 
-(defcustom emacs-anki-key nil
-  "Optional AnkiConnect API key.
+(defcustom emacs-anki-api-key nil
+  "AnkiConnect API key, if one is configured in AnkiConnect.
+Leave this nil when AnkiConnect does not require a key."
+  :type '(choice (const :tag "No key" nil) string))
 
-It is passed to the Python helper through the environment, not through its
-command line.  For most local installations this is nil."
-  :type '(choice (const :tag "No API key" nil) string)
-  :group 'emacs-anki)
+(defcustom emacs-anki-deck nil
+  "Deck to review.
+When nil, cards from every deck matching `emacs-anki-query' are
+reviewed.  A prefix argument to `emacs-anki-start' prompts for a
+deck instead."
+  :type '(choice (const :tag "All decks" nil) string))
 
-(defcustom emacs-anki-connect-timeout 5
-  "Seconds the Python helper waits for AnkiConnect."
+(defcustom emacs-anki-query "is:due"
+  "Anki search used to build the review queue.
+The search is passed to Anki's `findCards' action.  The default
+keeps the interface to cards Anki considers due.  Set this to
+something like \"(is:due OR is:new)\" to include new cards as
+well, or add other Anki search terms to narrow the queue."
+  :type 'string)
+
+(defcustom emacs-anki-timeout 10
+  "Seconds to wait for a response from AnkiConnect."
+  :type 'number)
+
+(defcustom emacs-anki-auto-refill t
+  "Whether to search for more due cards when the queue runs out.
+This makes cards answered Again reappear automatically once they
+are due again."
+  :type 'boolean)
+
+(defcustom emacs-anki-render-images t
+  "Whether to render images from Anki's media folder."
+  :type 'boolean)
+
+(defcustom emacs-anki-require-answer-reveal nil
+  "Whether rating requires revealing the answer first.
+When nil, the rating keys work directly from the question side.
+Set this to t for Anki-like behavior where 1-4 are rejected until
+`SPC' has revealed the answer."
+  :type 'boolean)
+
+(defun emacs-anki--set-timer-interval (symbol value)
+  "Set SYMBOL to VALUE and restart the timer when the mode is active."
+  (set-default symbol value)
+  (when (and (boundp 'emacs-anki-timer-mode) emacs-anki-timer-mode)
+    (emacs-anki--start-timer)))
+
+(defcustom emacs-anki-timer-interval 15
+  "Minutes between automatic review popups.
+The first popup appears one interval after `emacs-anki-timer-mode'
+is enabled."
   :type 'number
-  :group 'emacs-anki)
+  :set #'emacs-anki--set-timer-interval)
 
-(defcustom emacs-anki-mute-audio t
-  "Whether to suppress Anki's automatic audio while using the bridge.
+(defcustom emacs-anki-close-after-timer-review t
+  "Whether a timer-opened side window closes after one answer.
+When nil, a timer-opened review continues through the queue just
+like `emacs-anki-now'.  Manually opened reviews always continue."
+  :type 'boolean)
 
-The Python helper temporarily turns off the current deck preset's `autoplay'
-option while it shows or answers a card, then restores it.  This prevents card
-audio from playing when a review is submitted through Emacs.  Set this to nil
-to leave Anki's audio behavior untouched."
-  :type 'boolean
-  :group 'emacs-anki)
+(defcustom emacs-anki-side-window-side 'right
+  "Side of the frame used for timer review popups.
+Left and right popups use `emacs-anki-side-window-width'.  Top and
+bottom popups fit their contents up to `emacs-anki-side-window-height'."
+  :type '(choice (const :tag "Right" right)
+                 (const :tag "Left" left)
+                 (const :tag "Top" top)
+                 (const :tag "Bottom" bottom)))
 
-(defcustom emacs-anki-frame-width 72
-  "Width of the review child frame in characters."
-  :type 'integer
-  :group 'emacs-anki)
+(defcustom emacs-anki-side-window-width 60
+  "Width in columns of the timer review side window.
+This applies when `emacs-anki-side-window-side' is `left' or `right'."
+  :type 'integer)
 
-(defcustom emacs-anki-frame-min-height 5
-  "Minimum height of the review child frame in lines."
-  :type 'integer
-  :group 'emacs-anki)
-
-(defcustom emacs-anki-frame-max-height 28
-  "Maximum height of the review child frame in lines.
-
-If a card is longer than this, C-v and M-v scroll inside the popup."
-  :type 'integer
-  :group 'emacs-anki)
+(defcustom emacs-anki-side-window-height 20
+  "Maximum height in lines of a top or bottom review side window.
+The window is fitted to its contents up to this height."
+  :type 'integer)
 
 (defcustom emacs-anki-focus-on-popup t
-  "Whether the review popup should take keyboard focus when it appears.
-
-Set this to nil if the timer must never steal focus.  You can then click the
-popup to review it.  Keys 1, 3, SPC, and q work once it has focus."
-  :type 'boolean
-  :group 'emacs-anki)
+  "Whether a timer-opened side window should take keyboard focus.
+When nil, the popup appears without moving the selected window;
+click or select it before using the review keys."
+  :type 'boolean)
 
 (defcustom emacs-anki-skip-during-minibuffer t
-  "Whether a timer-triggered popup is skipped while the minibuffer is active."
-  :type 'boolean
-  :group 'emacs-anki)
+  "Whether to skip a timer popup while the minibuffer is active."
+  :type 'boolean)
 
-(defcustom emacs-anki--process-grace 5
-  "Extra seconds before the Emacs side kills a stuck Python helper."
-  :type 'number
-  :group 'emacs-anki)
+(defconst emacs-anki--buffer-name "*Anki Review*"
+  "Name of the review buffer.")
 
-(defface emacs-anki-header-face
-  '((t :weight bold :height 1.08))
-  "Face for the review popup heading."
-  :group 'emacs-anki)
+(defvar-local emacs-anki--card nil
+  "The card record currently being displayed.")
 
-(defface emacs-anki-controls-face
-  '((t :inherit font-lock-keyword-face))
-  "Face for the key hints."
-  :group 'emacs-anki)
+(defvar-local emacs-anki--queue nil
+  "Card IDs waiting to be shown.")
+
+(defvar-local emacs-anki--reviewed 0
+  "Number of cards answered in this session.")
+
+(defvar-local emacs-anki--total 0
+  "Number of cards in this session, including refills.")
+
+(defvar-local emacs-anki--answer-shown nil
+  "Non-nil when the current card's answer is visible.")
+
+(defvar-local emacs-anki--media-dir nil
+  "Anki's media directory, used to resolve relative image paths.")
+
+(defvar-local emacs-anki--skip-refill nil
+  "Non-nil when a card lookup failed during this session.
+Refilling would risk showing the same broken card forever.")
+
+(defvar emacs-anki--timer nil
+  "Repeating timer used by `emacs-anki-timer-mode'.")
+
+(defvar emacs-anki--side-window nil
+  "Window used for a timer or side-window review, if any.")
+
+(defvar emacs-anki--timer-review nil
+  "Non-nil when the active review was opened by the timer.")
+
+(defface emacs-anki-title-face
+  '((t :inherit bold :height 1.1))
+  "Face for the review buffer title.")
+
+(defface emacs-anki-deck-face
+  '((t :inherit font-lock-constant-face))
+  "Face for the deck name.")
+
+(defface emacs-anki-section-face
+  '((t :inherit bold))
+  "Face for QUESTION and ANSWER headings.")
 
 (defface emacs-anki-meta-face
   '((t :inherit shadow))
-  "Face for deck and model information."
-  :group 'emacs-anki)
+  "Face for secondary information.")
 
-(defface emacs-anki-question-face
-  '((t :inherit default))
-  "Face for the question text."
-  :group 'emacs-anki)
+(defface emacs-anki-key-face
+  '((t :inherit bold))
+  "Face for key hints.")
 
-(defface emacs-anki-answer-heading-face
-  '((t :inherit font-lock-function-name-face :weight bold))
-  "Face for the answer heading."
-  :group 'emacs-anki)
+(defface emacs-anki-button-face
+  '((t :inherit button))
+  "Face for rating buttons.")
 
-(defface emacs-anki-answer-face
-  '((t :inherit default))
-  "Face for the answer text."
-  :group 'emacs-anki)
+(defface emacs-anki-again-face
+  '((t :inherit error))
+  "Face for the Again rating.")
+
+(defface emacs-anki-hard-face
+  '((t :inherit warning))
+  "Face for the Hard rating.")
+
+(defface emacs-anki-good-face
+  '((t :inherit success))
+  "Face for the Good rating.")
+
+(defface emacs-anki-easy-face
+  '((t :inherit font-lock-keyword-face))
+  "Face for the Easy rating.")
 
 (defface emacs-anki-error-face
-  '((t :inherit error))
-  "Face for errors shown in the popup."
-  :group 'emacs-anki)
+  '((t :inherit error :weight bold))
+  "Face for connection errors.")
 
-(defvar emacs-anki--timer nil
-  "Repeating review timer.")
+(defconst emacs-anki--ratings
+  '((1 "Again" emacs-anki-again-face)
+    (2 "Hard"  emacs-anki-hard-face)
+    (3 "Good"  emacs-anki-good-face)
+    (4 "Easy"  emacs-anki-easy-face))
+  "Ratings accepted by Anki, with their display names and faces.")
 
-(defvar emacs-anki--process nil
-  "Currently running Python helper, if any.")
+(defun emacs-anki--empty-object ()
+  "Return an empty JSON object."
+  (make-hash-table :test #'equal))
 
-(defvar emacs-anki--busy nil
-  "Non-nil while a Python request is in flight.")
+(defun emacs-anki--fail (format-string &rest args)
+  "Signal an error described by FORMAT-STRING and ARGS."
+  (signal 'error (list (apply #'format format-string args))))
 
-(defvar emacs-anki--timer-review nil
-  "Non-nil when the current popup was opened by the review timer.")
+(defun emacs-anki--escape-search (string)
+  "Escape STRING for use inside a quoted Anki search term."
+  (mapconcat (lambda (char)
+               (if (memq char '(?\" ?\\))
+                   (concat "\\" (char-to-string char))
+                 (char-to-string char)))
+             (string-to-list string)
+             ""))
 
-(defvar emacs-anki--deck-choices nil
-  "Deck names most recently returned by AnkiConnect.")
+(defun emacs-anki--search-query ()
+  "Return the Anki search query for this session."
+  (let ((query (string-trim (or emacs-anki-query ""))))
+    (when (string-empty-p query)
+      (emacs-anki--fail "`emacs-anki-query' is empty"))
+    (if (and emacs-anki-deck (not (string-empty-p emacs-anki-deck)))
+        (format "deck:\"%s\" (%s)"
+                (emacs-anki--escape-search emacs-anki-deck)
+                query)
+      query)))
 
-(defvar emacs-anki-deck-history nil
-  "Minibuffer history for `emacs-anki-set-deck'.")
+(defun emacs-anki--request (action &optional params)
+  "Call AnkiConnect ACTION with PARAMS and return its result.
+Signal an error on a connection, HTTP, or API error."
+  (let* ((params (or params (emacs-anki--empty-object)))
+         (payload (append `((action . ,action)
+                            (version . 6)
+                            (params . ,params))
+                          (when emacs-anki-api-key
+                            `((key . ,emacs-anki-api-key)))))
+         (url-request-method "POST")
+         (url-request-extra-headers
+          '(("Content-Type" . "application/json")))
+         (url-request-data (encode-coding-string (json-encode payload) 'utf-8))
+         (url-show-status nil)
+         (url-proxy-services nil)
+         (response-buffer
+          (condition-case err
+              (url-retrieve-synchronously
+               emacs-anki-url t t emacs-anki-timeout)
+            (error
+             (emacs-anki--fail "Could not contact AnkiConnect at %s: %s"
+                                emacs-anki-url
+                                (error-message-string err))))))
+    (unless response-buffer
+      (emacs-anki--fail "Timed out waiting for AnkiConnect at %s"
+                         emacs-anki-url))
+    (unwind-protect
+        (with-current-buffer response-buffer
+          (goto-char (point-min))
+          (unless (re-search-forward "^HTTP/[0-9.]+ \\([0-9]+\\)" nil t)
+            (emacs-anki--fail
+             "Could not connect to AnkiConnect at %s (is Anki running with AnkiConnect enabled?)"
+             emacs-anki-url))
+          (let ((status (string-to-number (match-string 1))))
+            (goto-char (point-min))
+            (unless (re-search-forward "\r?\n\r?\n" nil t)
+              (emacs-anki--fail "AnkiConnect returned an empty HTTP response"))
+            (let* ((raw (buffer-substring-no-properties (point) (point-max)))
+                   (body (if (multibyte-string-p raw)
+                             raw
+                           (decode-coding-string raw 'utf-8))))
+              (when (/= status 200)
+                (emacs-anki--fail "AnkiConnect returned HTTP %d%s"
+                                   status
+                                   (if (= status 401)
+                                       " (check `emacs-anki-api-key')"
+                                     "")))
+              (let ((reply
+                     (condition-case err
+                         (json-parse-string body
+                                            :object-type 'alist
+                                            :array-type 'list
+                                            :null-object nil
+                                            :false-object :json-false)
+                       (error
+                        (emacs-anki--fail "Invalid JSON from AnkiConnect: %s"
+                                           (error-message-string err))))))
+                (let ((api-error (alist-get 'error reply)))
+                  (when (and api-error (not (eq api-error :json-false)))
+                    (emacs-anki--fail "AnkiConnect: %s" api-error)))
+                (alist-get 'result reply)))))
+      (when (buffer-live-p response-buffer)
+        (kill-buffer response-buffer)))))
 
-(defvar emacs-anki--frame nil
-  "Current review child frame.")
+(defun emacs-anki--media-directory ()
+  "Return Anki's media directory, or nil if it is unavailable."
+  (condition-case nil
+      (let ((directory (emacs-anki--request "getMediaDirPath")))
+        (when (and (stringp directory) (not (string-empty-p directory)))
+          (file-name-as-directory (expand-file-name directory))))
+    (error nil)))
 
-(defvar emacs-anki--buffer nil
-  "Buffer holding the rendered review text.")
+(defun emacs-anki--find-cards ()
+  "Return the card IDs matching the current search."
+  (let* ((params `((query . ,(emacs-anki--search-query))))
+         (cards (emacs-anki--request "findCards" params)))
+    (seq-filter #'integerp (append cards nil))))
 
-(defvar emacs-anki--card nil
-  "Normalized card currently displayed.")
+(defun emacs-anki--card-info (card-id)
+  "Return AnkiConnect's record for CARD-ID."
+  (let* ((params `((cards . ,(vector card-id))))
+         (cards (emacs-anki--request "cardsInfo" params))
+         (card (car cards)))
+    (unless (and card (alist-get 'cardId card))
+      (emacs-anki--fail "Anki returned no information for card %s" card-id))
+    card))
 
-(defvar emacs-anki--revealed nil
-  "Non-nil when the answer is visible in the popup.")
+(defun emacs-anki--refill-queue ()
+  "Replace the queue with newly due cards.
+Return non-nil when at least one card was found."
+  (let ((cards (emacs-anki--find-cards)))
+    (when cards
+      (setq emacs-anki--queue cards
+            emacs-anki--total (+ emacs-anki--reviewed (length cards)))
+      t)))
 
-(defvar emacs-anki--parent-frame nil
-  "Frame that owns the review child frame.")
+(defun emacs-anki--advance ()
+  "Show the next card, or a completion message when the queue is empty."
+  (setq emacs-anki--answer-shown nil)
+  (if (not emacs-anki--queue)
+      (if (and emacs-anki-auto-refill
+               (not emacs-anki--skip-refill)
+               (> emacs-anki--reviewed 0)
+               (emacs-anki--refill-queue))
+          (emacs-anki--advance)
+        (setq emacs-anki--card nil)
+        (if (and emacs-anki--timer-review
+                 (emacs-anki--side-window-live-p))
+            (emacs-anki--close-side-window
+             (if (zerop emacs-anki--reviewed)
+                 "No cards due."
+               "Review finished."))
+          (emacs-anki--render)))
+    (let* ((card-id (pop emacs-anki--queue))
+           (card (condition-case err
+                     (emacs-anki--card-info card-id)
+                   (error
+                    (setq emacs-anki--skip-refill t)
+                    (message "Skipping card %s: %s"
+                             card-id (error-message-string err))
+                    nil))))
+      (if card
+          (progn
+            (setq emacs-anki--card card)
+            (emacs-anki--render))
+        (emacs-anki--advance)))))
 
-(defvar emacs-anki--minibuffer-active nil
-  "Non-nil while the terminal review is displayed in the echo area.")
+(defun emacs-anki--window-width ()
+  "Return a sensible width for rendering card HTML."
+  (let ((window (get-buffer-window (current-buffer))))
+    (if window
+        (window-body-width window)
+      80)))
 
-(defvar emacs-anki--minibuffer-text nil
-  "Text last shown for the terminal review.")
+(defun emacs-anki--html-to-text (html)
+  "Strip HTML tags and decode common entities in HTML."
+  (let ((text (replace-regexp-in-string "<br[^>]*>" "\n" html)))
+    (setq text (replace-regexp-in-string "<[^>]+>" " " text))
+    (setq text (replace-regexp-in-string "\\(?:&nbsp;\\|&#160;\\)" " " text))
+    (setq text (replace-regexp-in-string "&lt;" "<" text))
+    (setq text (replace-regexp-in-string "&gt;" ">" text))
+    (setq text (replace-regexp-in-string "&quot;" "\"" text))
+    (setq text (replace-regexp-in-string "&#39;\\|&apos;" "'" text))
+    (setq text (replace-regexp-in-string "&amp;" "&" text))
+    (string-trim (replace-regexp-in-string "[ \t]+" " " text))))
 
-(defvar emacs-anki--minibuffer-exit-function nil
-  "Function that removes the terminal review keymap, if installed.")
+(defun emacs-anki--render-html (html)
+  "Render card HTML to a string, preserving text properties."
+  (if (or (null html) (string-empty-p (string-trim html)))
+      ""
+    (let ((width (emacs-anki--window-width)))
+      (condition-case nil
+          (let ((render-buffer (generate-new-buffer " *emacs-anki-html*")))
+            (unwind-protect
+                (with-current-buffer render-buffer
+                  (let ((default-directory
+                         (or emacs-anki--media-dir default-directory)))
+                    (insert html)
+                    (let ((dom (libxml-parse-html-region
+                                (point-min) (point-max))))
+                      (erase-buffer)
+                      (let ((shr-width (max 40 (- width 2)))
+                            ;; `shr-use-fonts' can introduce spurious line
+                            ;; breaks between inline elements in some Emacs
+                            ;; versions.  Bold/italic faces still work.
+                            (shr-use-fonts nil)
+                            (shr-inhibit-images (not emacs-anki-render-images))
+                            (shr-blocked-images nil))
+                        (shr-insert-document dom))))
+                  (buffer-string))
+              (kill-buffer render-buffer)))
+        (error (emacs-anki--html-to-text html))))))
 
-(defvar emacs-anki--minibuffer-disarming nil
-  "Non-nil while the terminal review keymap is being removed on purpose.")
+(defun emacs-anki--insert-html (html)
+  "Insert rendered card HTML at point."
+  (let ((rendered (emacs-anki--render-html html)))
+    (if (string-empty-p rendered)
+        (insert (propertize "(empty)" 'face 'emacs-anki-meta-face))
+      (insert rendered))))
 
-(defvar emacs-anki--display-frame nil
-  "Frame showing the terminal echo-area review.")
+(defun emacs-anki--deck-label ()
+  "Return a label for the deck being reviewed."
+  (or (alist-get 'deckName emacs-anki--card)
+      emacs-anki-deck
+      "All decks"))
 
-(defvar emacs-anki--frame-focused nil
-  "Non-nil once the active review has held input focus.")
+(defun emacs-anki--next-review-label (ease)
+  "Return Anki's interval label for EASE, if available."
+  (let ((labels (alist-get 'nextReviews emacs-anki--card)))
+    (when (and labels (>= (length labels) ease))
+      (seq-elt labels (1- ease)))))
 
-(defvar emacs-anki--focus-timer nil
-  "Debounce timer for closing a review that lost focus.")
+(defun emacs-anki--insert-header ()
+  "Insert the review buffer header."
+  (insert (propertize "Anki Review" 'face 'emacs-anki-title-face)
+          "  |  "
+          (propertize (emacs-anki--deck-label) 'face 'emacs-anki-deck-face)
+          "  |  "
+          (propertize (format "%d/%d" emacs-anki--reviewed emacs-anki--total)
+                      'face 'emacs-anki-meta-face)
+          "\n"
+          (make-string (min 72 (max 20 (- (emacs-anki--window-width) 2)))
+                       ?-)
+          "\n\n"))
 
-(defvar emacs-anki--closing-for-focus-loss nil
-  "Non-nil while closing a review because it lost input focus.")
+(defun emacs-anki--insert-footer ()
+  "Insert the footer with key hints."
+  (insert "\n")
+  (when (and emacs-anki--card
+             (or emacs-anki--answer-shown
+                 (not emacs-anki-require-answer-reveal)))
+    (insert (propertize "1-4" 'face 'emacs-anki-key-face)
+            (if emacs-anki--answer-shown
+                " rate   "
+              " rate blind   ")))
+  (insert (propertize "g" 'face 'emacs-anki-key-face) " refresh   "
+          (propertize "q" 'face 'emacs-anki-key-face) " quit\n"))
+
+(defun emacs-anki--insert-ratings ()
+  "Insert the four rating buttons at point."
+  (dolist (rating emacs-anki--ratings)
+    (let* ((ease (nth 0 rating))
+           (name (nth 1 rating))
+           (face (nth 2 rating))
+           (label (emacs-anki--next-review-label ease))
+           (text (format "[%d] %s%s"
+                         ease name
+                         (if label (format " (%s)" label) ""))))
+      (insert-text-button text
+                          'action (lambda (_button)
+                                    (emacs-anki--answer ease))
+                          'follow-link t
+                          'face face
+                          'help-echo (format "Rate this card %s" name))
+      (insert "   ")))
+  (insert "\n"))
+
+(defun emacs-anki--insert-completion ()
+  "Insert a message explaining why there is no card to show."
+  (if (and (zerop emacs-anki--total) (zerop emacs-anki--reviewed))
+      (progn
+        (insert (propertize "No cards match the current search."
+                            'face 'emacs-anki-title-face)
+                "\n\n")
+        (insert "Query: "
+                (propertize (condition-case nil
+                                (emacs-anki--search-query)
+                              (error "<invalid>"))
+                            'face 'emacs-anki-meta-face)
+                "\n\n"
+                "Change `emacs-anki-deck' or `emacs-anki-query', "
+                "then press g to try again.\n"))
+    (insert (propertize
+             (format "Review complete. %d card%s reviewed."
+                     emacs-anki--reviewed
+                     (if (= emacs-anki--reviewed 1) "" "s"))
+             'face 'emacs-anki-title-face)
+            "\n\n"
+            "Press g to look for more due cards.\n")))
+
+(defun emacs-anki--render ()
+  "Redraw the review buffer from the current state."
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (emacs-anki--insert-header)
+    (if (not emacs-anki--card)
+        (emacs-anki--insert-completion)
+      (insert (propertize "QUESTION" 'face 'emacs-anki-section-face) "\n\n")
+      (emacs-anki--insert-html (alist-get 'question emacs-anki--card))
+      (insert "\n\n")
+      (if emacs-anki--answer-shown
+          (progn
+            (insert (propertize "ANSWER" 'face 'emacs-anki-section-face)
+                    "\n\n")
+            (emacs-anki--insert-html (alist-get 'answer emacs-anki--card))
+            (insert "\n\n")
+            (emacs-anki--insert-ratings))
+        (insert (propertize "SPC" 'face 'emacs-anki-key-face)
+                " show answer\n")))
+    (emacs-anki--insert-footer)
+    (setq buffer-read-only t)
+    (goto-char (point-min))
+    (emacs-anki--refit-review-side-window)))
+
+(defun emacs-anki--show-loading ()
+  "Show a loading message in the review buffer."
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (insert (propertize "Connecting to AnkiConnect..." 'face 'emacs-anki-meta-face)
+            "\n")
+    (setq buffer-read-only t)))
+
+(defun emacs-anki--show-error (err)
+  "Display ERR in the review buffer with a retry hint."
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (insert (propertize "Anki Review: connection problem"
+                        'face 'emacs-anki-error-face)
+            "\n\n"
+            (error-message-string err)
+            "\n\n"
+            "Endpoint: " emacs-anki-url "\n\n"
+            "Make sure Anki is running with the AnkiConnect add-on enabled.  "
+            "Press g to retry or q to quit.\n")
+    (setq buffer-read-only t)
+    (goto-char (point-min))))
+
+(defun emacs-anki--start-session ()
+  "Load a fresh queue and display its first card."
+  (setq emacs-anki--card nil
+        emacs-anki--queue nil
+        emacs-anki--reviewed 0
+        emacs-anki--total 0
+        emacs-anki--answer-shown nil
+        emacs-anki--media-dir nil
+        emacs-anki--skip-refill nil)
+  (setq emacs-anki--queue (emacs-anki--find-cards)
+        emacs-anki--total (length emacs-anki--queue)
+        emacs-anki--media-dir (emacs-anki--media-directory))
+  (emacs-anki--advance))
+
+(defun emacs-anki--read-deck ()
+  "Prompt for a deck name, returning nil for all decks."
+  (let* ((decks (emacs-anki--request "deckNames"))
+         (choice (completing-read "Deck (RET for all): "
+                                  decks nil nil nil nil
+                                  (or emacs-anki-deck ""))))
+    (unless (string-empty-p choice)
+      choice)))
+
+;;;###autoload
+(defun emacs-anki-set-deck (&optional save)
+  "Choose the deck to review.
+With prefix argument SAVE, persist the choice through Customize.  If
+a review is open, refresh it against the new deck."
+  (interactive "P")
+  (let ((choice (emacs-anki--read-deck)))
+    (if save
+        (customize-save-variable 'emacs-anki-deck choice)
+      (setq emacs-anki-deck choice))
+    (when (emacs-anki--review-visible-p)
+      (emacs-anki-refresh))
+    (message "Anki deck: %s%s"
+             (or choice "All decks")
+             (if save " (saved)" ""))))
+
+;; ---------------------------------------------------------------------------
+;; Side-window and timer reviews
+
+(defun emacs-anki--side-window-live-p ()
+  "Return non-nil when the tracked side window shows the review buffer."
+  (and (window-live-p emacs-anki--side-window)
+       (eq (window-buffer emacs-anki--side-window)
+           (get-buffer emacs-anki--buffer-name))))
+
+(defun emacs-anki--review-window ()
+  "Return a window displaying the review buffer, if any."
+  (or (and (emacs-anki--side-window-live-p)
+           emacs-anki--side-window)
+      (get-buffer-window emacs-anki--buffer-name)))
+
+(defun emacs-anki--review-visible-p ()
+  "Return non-nil when the review buffer is visible in a window."
+  (let ((window (emacs-anki--review-window)))
+    (and (window-live-p window) t)))
+
+(defun emacs-anki--review-buffer ()
+  "Return the live review buffer, if a review is active."
+  (let ((window (emacs-anki--review-window)))
+    (cond
+     ((derived-mode-p 'emacs-anki-review-mode) (current-buffer))
+     ((window-live-p window) (window-buffer window))
+     (t nil))))
+
+(defun emacs-anki--side-window-side ()
+  "Return the configured side, falling back to `right' for bad values."
+  (if (memq emacs-anki-side-window-side '(left right top bottom))
+      emacs-anki-side-window-side
+    'right))
+
+(defun emacs-anki--side-window-action ()
+  "Return the `display-buffer' action for the timer side window."
+  (let ((side (emacs-anki--side-window-side)))
+    `((display-buffer-in-side-window)
+      (side . ,side)
+      (slot . 0)
+      ,@(if (memq side '(left right))
+            `((window-width . ,(max 20 emacs-anki-side-window-width))
+              (preserve-size . (t . nil)))
+          `((window-height . ,(max 3 emacs-anki-side-window-height))
+            (preserve-size . (nil . t)))))))
+
+(defun emacs-anki--fit-side-window (window)
+  "Fit WINDOW to its contents when it is a top or bottom side window."
+  (when (and (window-live-p window)
+             (memq (emacs-anki--side-window-side) '(top bottom)))
+    (condition-case nil
+        (fit-window-to-buffer window
+                              (max 3 emacs-anki-side-window-height)
+                              (max 3 (min 5 emacs-anki-side-window-height)))
+      (error nil))))
+
+(defun emacs-anki--refit-review-side-window ()
+  "Refit the tracked review side window after its contents change."
+  (when (and (window-live-p emacs-anki--side-window)
+             (eq (window-buffer emacs-anki--side-window) (current-buffer)))
+    (emacs-anki--fit-side-window emacs-anki--side-window)))
+
+(defun emacs-anki--display-side-window (&optional timer)
+  "Show the review buffer in a side window.
+TIMER non-nil marks this as a timer-opened review.  A timer review
+closes after one answer when `emacs-anki-close-after-timer-review'
+is non-nil."
+  (let ((buffer (get-buffer-create emacs-anki--buffer-name))
+        (window nil))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'emacs-anki-review-mode)
+        (emacs-anki-review-mode))
+      (setq emacs-anki--timer-review timer)
+      (emacs-anki--show-loading))
+    (setq window
+          (condition-case nil
+              (display-buffer buffer (emacs-anki--side-window-action))
+            (error (display-buffer buffer))))
+    (setq emacs-anki--side-window window)
+    (when (and emacs-anki-focus-on-popup (window-live-p window))
+      (select-window window)
+      (when (display-graphic-p)
+        (select-frame-set-input-focus (window-frame window))))
+    (redisplay t)
+    (with-current-buffer buffer
+      (condition-case err
+          (emacs-anki--start-session)
+        (error
+         (setq emacs-anki--timer-review timer)
+         (if timer
+             (progn
+               (emacs-anki--close-side-window)
+               (message "Anki review: %s" (error-message-string err)))
+           (emacs-anki--show-error err)))))
+    (when (window-live-p window)
+      (emacs-anki--fit-side-window window))))
+
+(defun emacs-anki--close-side-window (&optional message)
+  "Close the tracked side window and optionally report MESSAGE."
+  (let ((window emacs-anki--side-window))
+    (setq emacs-anki--side-window nil
+          emacs-anki--timer-review nil)
+    (when (window-live-p window)
+      (if (window-parameter window 'window-side)
+          (condition-case nil
+              (delete-window window)
+            (error
+             (when (window-live-p window)
+               (with-selected-window window
+                 (quit-window)))))
+        ;; `display-buffer' fell back to an ordinary window.
+        (with-selected-window window
+          (quit-window))))
+    (when message
+      (message "Anki review: %s" message))))
+
+(defun emacs-anki--focus-review-window ()
+  "Focus the visible review window, returning non-nil on success."
+  (let ((window (emacs-anki--review-window)))
+    (when (window-live-p window)
+      (select-window window)
+      (when (display-graphic-p)
+        (select-frame-set-input-focus (window-frame window)))
+      t)))
+
+;;;###autoload
+(defun emacs-anki-popup (&optional timer)
+  "Show the review in a side-window popup.
+TIMER non-nil marks the popup as timer-opened, which lets
+`emacs-anki-close-after-timer-review' close it after one answer.
+This is the entry point used by the separate timer front end; it does
+not start or stop a timer itself."
+  (interactive)
+  (if (emacs-anki--review-visible-p)
+      (progn
+        (emacs-anki--focus-review-window)
+        (message "Anki review is already open"))
+    (emacs-anki--display-side-window timer)))
+
+;;;###autoload
+(defun emacs-anki-now ()
+  "Open a side-window review immediately.
+This does not wait for `emacs-anki-timer-mode'.  The review keeps
+showing cards until the queue is empty or `emacs-anki-dismiss' is
+called."
+  (interactive)
+  (emacs-anki-popup nil))
+
+;;;###autoload
+(defun emacs-anki-dismiss ()
+  "Close the current Anki review."
+  (interactive)
+  (cond
+   ((emacs-anki--side-window-live-p)
+    (emacs-anki--close-side-window "Review dismissed."))
+   ((emacs-anki--review-window)
+    (let ((window (emacs-anki--review-window)))
+      (with-selected-window window
+        (quit-window))
+      (message "Anki review dismissed")))
+   (t
+    (message "No Anki review is open"))))
 
 (defun emacs-anki--interval-seconds ()
-  "Return the configured interval in seconds, with a small safety floor."
-  (max 1 (round (* 60 (float emacs-anki-interval)))))
+  "Return the timer interval in seconds, with a one-second floor."
+  (max 1 (round (* 60 (float emacs-anki-timer-interval)))))
 
 (defun emacs-anki--start-timer ()
   "Start or restart the periodic review timer."
   (emacs-anki--stop-timer)
-  (setq emacs-anki--timer
-        (run-at-time (emacs-anki--interval-seconds)
-                     (emacs-anki--interval-seconds)
-                     #'emacs-anki--on-timer)))
+  (let ((seconds (emacs-anki--interval-seconds)))
+    (setq emacs-anki--timer
+          (run-at-time seconds seconds #'emacs-anki--on-timer))))
 
 (defun emacs-anki--stop-timer ()
   "Stop the periodic review timer."
@@ -256,839 +805,148 @@ popup to review it.  Keys 1, 3, SPC, and q work once it has focus."
     (cancel-timer emacs-anki--timer))
   (setq emacs-anki--timer nil))
 
-;;;###autoload
-(define-minor-mode emacs-anki-mode
-  "Periodically show due Anki cards in a child frame or the echo area.
-
-This is a global minor mode.  Anki must be running with AnkiConnect
-installed, and the Python helper must be available at
-`emacs-anki-python-file'."
-  :global t
-  :lighter nil
-  :group 'emacs-anki
-  (if emacs-anki-mode
-      (progn
-        (emacs-anki--start-timer)
-        (message "Anki review every %s minute(s); next popup at %s (%s)"
-                 emacs-anki-interval
-                 (format-time-string "%H:%M"
-                                     (time-add
-                                      (current-time)
-                                      (seconds-to-time
-                                       (emacs-anki--interval-seconds))))
-                 (if (display-graphic-p) "child frame" "echo area")))
-    (emacs-anki--stop-timer)))
-
-;;;###autoload
-(defun emacs-anki-review-now ()
-  "Show the next due Anki card immediately."
-  (interactive)
-  (cond
-   ((emacs-anki--display-active-p)
-    (if (emacs-anki--review-unfocused-p)
-        ;; The popup was left behind by a focus change that we did not
-        ;; observe in time.  Drop it and start a fresh review.
-        (progn
-          (emacs-anki--close-review)
-          (setq emacs-anki--timer-review nil)
-          (emacs-anki--request '("card") #'emacs-anki--handle-card))
-      (emacs-anki--focus-display)
-      (message "Anki review popup is already open")))
-   (emacs-anki--busy
-    (message "Anki review: still waiting for Anki"))
-   (t
-    (setq emacs-anki--timer-review nil)
-    (emacs-anki--request '("card") #'emacs-anki--handle-card))))
-
 (defun emacs-anki--on-timer ()
-  "Timer callback for periodic reviews."
-  (unless (or emacs-anki--busy
-              (emacs-anki--display-active-p)
+  "Open a timer review if no review is already visible."
+  (unless (or (emacs-anki--review-visible-p)
               (and emacs-anki-skip-during-minibuffer
                    (active-minibuffer-window)))
-    (setq emacs-anki--timer-review t)
     (condition-case err
-        (emacs-anki--request '("card") #'emacs-anki--handle-card)
+        (emacs-anki-popup t)
       (error
-       (setq emacs-anki--timer-review nil)
        (message "Anki review: %s" (error-message-string err))))))
 
 ;;;###autoload
-(defun emacs-anki-dismiss ()
-  "Close the review popup and cancel any pending request."
-  (interactive)
-  (emacs-anki--cancel-request)
-  (emacs-anki--close-display)
-  (message "Anki review dismissed"))
+(define-minor-mode emacs-anki-timer-mode
+  "Periodically show due Anki cards in a side window.
+
+Anki must be running with AnkiConnect installed.  The first popup
+appears after `emacs-anki-timer-interval' minutes; use
+`M-x emacs-anki-now' to start one immediately."
+  :global t
+  :lighter nil
+  :group 'emacs-anki
+  (if emacs-anki-timer-mode
+      (progn
+        (emacs-anki--start-timer)
+        (message "Anki review every %s minute(s); next popup at %s"
+                 emacs-anki-timer-interval
+                 (format-time-string
+                  "%H:%M"
+                  (time-add (current-time)
+                            (seconds-to-time (emacs-anki--interval-seconds))))))
+    (emacs-anki--stop-timer)))
 
 ;;;###autoload
+(defun emacs-anki-start (&optional deck)
+  "Start reviewing Anki cards.
+With a prefix argument, prompt for DECK instead of using
+`emacs-anki-deck'.  With no prefix argument, use
+`emacs-anki-deck', or review all decks when it is nil."
+  (interactive
+   (list (when current-prefix-arg (emacs-anki--read-deck))))
+  (when (emacs-anki--side-window-live-p)
+    (emacs-anki--close-side-window))
+  (setq emacs-anki--timer-review nil)
+  (let ((emacs-anki-deck (or deck emacs-anki-deck))
+        (buffer (get-buffer-create emacs-anki--buffer-name)))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'emacs-anki-review-mode)
+        (emacs-anki-review-mode))
+      (emacs-anki--show-loading))
+    (pop-to-buffer buffer)
+    (redisplay t)
+    (with-current-buffer buffer
+      (condition-case err
+          (emacs-anki--start-session)
+        (error (emacs-anki--show-error err))))))
+
 (defun emacs-anki-refresh ()
-  "Reload the current card from Anki."
+  "Rebuild the review queue and restart counting."
   (interactive)
-  (cond
-   (emacs-anki--busy
-    (message "Anki review: still waiting for Anki"))
-   (t
-    (unless (emacs-anki--display-active-p)
-      (setq emacs-anki--timer-review nil))
-    (emacs-anki--request '("card") #'emacs-anki--handle-card))))
+  (if (not (derived-mode-p 'emacs-anki-review-mode))
+      (let ((buffer (emacs-anki--review-buffer)))
+        (if buffer
+            (with-current-buffer buffer
+              (emacs-anki-refresh))
+          (user-error "No Anki review is open")))
+    (emacs-anki--show-loading)
+    (redisplay t)
+    (condition-case err
+        (emacs-anki--start-session)
+      (error (emacs-anki--show-error err)))))
 
-;;;###autoload
-(defun emacs-anki-set-deck (&optional save)
-  "Choose the Anki deck to review from Anki's deck list.
-
-With a prefix argument, also save the choice through Customize.  Without it,
-the change lasts for the current Emacs session.  If a review popup is open, it
-is refreshed against the newly selected deck."
-  (interactive "P")
-  (cond
-   (emacs-anki--busy
-    (message "Anki review: wait for the current request before changing decks"))
-   (t
-    (emacs-anki--request
-     '("decks")
-     (lambda (data)
-       (if (eq (alist-get 'ok data) t)
-           (let ((decks (alist-get 'decks data)))
-             (if decks
-                 (progn
-                   (setq emacs-anki--deck-choices decks)
-                   (run-at-time
-                    0.01 nil
-                    (lambda () (emacs-anki--prompt-for-deck save))))
-               (message "Anki returned an empty deck list")))
-         (message "Anki review: %s"
-                  (or (alist-get 'error data) "could not list decks"))))))))
-
-(defun emacs-anki--prompt-for-deck (&optional save)
-  "Prompt for a deck from `emacs-anki--deck-choices'.
-
-When SAVE is non-nil, persist the selected value through Customize."
-  (let ((decks emacs-anki--deck-choices))
-    (if (null decks)
-        (message "Anki returned an empty deck list")
-      (let* ((default (and (member emacs-anki-deck decks) emacs-anki-deck))
-             (choice (completing-read "Anki deck: " decks nil t nil
-                                      'emacs-anki-deck-history default)))
-        (when (and choice (not (string-empty-p choice)))
-          (if save
-              (customize-save-variable 'emacs-anki-deck choice)
-            (setq emacs-anki-deck choice))
-          (message "Anki deck: %s%s" choice
-                   (if save " (saved)" " (this session only)"))
-          (when (emacs-anki--display-active-p)
-            (emacs-anki-refresh)))))))
-
-;;;###autoload
 (defun emacs-anki-show-answer ()
-  "Reveal the answer for the current card."
+  "Reveal the answer to the current card."
   (interactive)
-  (cond
-   ((null emacs-anki--card)
-    (message "Anki review: no card is displayed"))
-   (emacs-anki--revealed
-    (message "Answer is already shown"))
-   (emacs-anki--busy
-    (message "Anki review: still waiting for Anki"))
-   (t
-    (emacs-anki--request
-     (list "show" "--card-id" (number-to-string (alist-get 'id emacs-anki--card)))
-     #'emacs-anki--handle-shown))))
+  (if (not (derived-mode-p 'emacs-anki-review-mode))
+      (let ((buffer (emacs-anki--review-buffer)))
+        (if buffer
+            (with-current-buffer buffer
+              (emacs-anki-show-answer))
+          (user-error "No Anki review is open")))
+    (unless emacs-anki--card
+      (user-error "There is no current card"))
+    (unless emacs-anki--answer-shown
+      (setq emacs-anki--answer-shown t)
+      (emacs-anki--render)
+      (message "1 Again, 2 Hard, 3 Good, 4 Easy"))))
+
+(defun emacs-anki--submit (ease)
+  "Submit EASE for the current card and advance.
+EASE is 1 (Again), 2 (Hard), 3 (Good), or 4 (Easy)."
+  (unless emacs-anki--card
+    (user-error "There is no current card"))
+  (when (and emacs-anki-require-answer-reveal
+             (not emacs-anki--answer-shown))
+    (user-error "Press SPC to show the answer first"))
+  (let* ((card-id (alist-get 'cardId emacs-anki--card))
+         (answers (vector `((cardId . ,card-id) (ease . ,ease))))
+         (result (emacs-anki--request "answerCards"
+                                       `((answers . ,answers)))))
+    (unless (and (consp result) (eq (car result) t))
+      (emacs-anki--fail
+       "Anki refused the answer (the card may be suspended, buried, or open in Anki's reviewer)"))
+    (setq emacs-anki--reviewed (1+ emacs-anki--reviewed)
+          emacs-anki--card nil
+          emacs-anki--answer-shown nil)
+    (if (and emacs-anki--timer-review
+             emacs-anki-close-after-timer-review
+             (emacs-anki--side-window-live-p))
+        (emacs-anki--close-side-window "Card reviewed.")
+      (emacs-anki--advance))))
+
+(defun emacs-anki--answer (ease)
+  "Answer the current card with EASE, reporting API errors politely."
+  (if (not (derived-mode-p 'emacs-anki-review-mode))
+      (let ((buffer (emacs-anki--review-buffer)))
+        (if buffer
+            (with-current-buffer buffer
+              (emacs-anki--answer ease))
+          (user-error "No Anki review is open")))
+    (condition-case err
+        (emacs-anki--submit ease)
+      (error
+       (message "Anki review: %s" (error-message-string err))))))
 
 (defun emacs-anki-again ()
-  "Answer the current card with Again."
+  "Rate the current card Again."
   (interactive)
   (emacs-anki--answer 1))
 
 (defun emacs-anki-hard ()
-  "Answer the current card with Hard."
+  "Rate the current card Hard."
   (interactive)
   (emacs-anki--answer 2))
 
 (defun emacs-anki-good ()
-  "Answer the current card with Good."
+  "Rate the current card Good."
   (interactive)
   (emacs-anki--answer 3))
 
 (defun emacs-anki-easy ()
-  "Answer the current card with Easy."
+  "Rate the current card Easy."
   (interactive)
   (emacs-anki--answer 4))
-
-(defun emacs-anki--answer (ease)
-  "Submit EASE for the current card."
-  (let ((card emacs-anki--card))
-    (cond
-     ((null card)
-      (message "Anki review: no card is displayed"))
-     (emacs-anki--busy
-      (message "Anki review: still waiting for Anki"))
-     ((not (emacs-anki--ease-available-p card ease))
-      (message "Anki did not offer the %s button for this card"
-               (or (alist-get ease '((1 . "Again") (2 . "Hard")
-                                     (3 . "Good") (4 . "Easy")))
-                   (number-to-string ease))))
-     (t
-      (emacs-anki--request
-       (list "answer"
-             (number-to-string ease)
-             "--card-id"
-             (number-to-string (alist-get 'id card)))
-       #'emacs-anki--handle-answered)))))
-
-(defun emacs-anki--ease-available-p (card ease)
-  "Return non-nil if CARD offers a button with EASE."
-  (seq-some (lambda (button)
-              (equal (alist-get 'ease button) ease))
-            (alist-get 'buttons card)))
-
-(defvar emacs-anki-minibuffer-map
-  (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "SPC") #'emacs-anki-show-answer)
-    (define-key map (kbd "RET") #'emacs-anki-show-answer)
-    (define-key map (kbd "1") #'emacs-anki-again)
-    (define-key map (kbd "2") #'emacs-anki-hard)
-    (define-key map (kbd "3") #'emacs-anki-good)
-    (define-key map (kbd "4") #'emacs-anki-easy)
-    (define-key map (kbd "g") #'emacs-anki-refresh)
-    (define-key map (kbd "q") #'emacs-anki-dismiss)
-    map)
-  "Keymap active while the terminal review is shown in the echo area.")
-
-(defun emacs-anki--handle-card (data)
-  "Handle a `card' response in DATA."
-  (if (eq (alist-get 'ok data) t)
-      (let ((card (alist-get 'card data))
-            (msg (alist-get 'message data)))
-        (if card
-            (emacs-anki--show-card card)
-          (emacs-anki--finish (or msg "No cards are due."))))
-    (emacs-anki--handle-error data)))
-
-(defun emacs-anki--handle-shown (data)
-  "Handle a `show' response in DATA."
-  (if (eq (alist-get 'ok data) t)
-      (progn
-        (setq emacs-anki--revealed t)
-        (emacs-anki--render)
-        (emacs-anki--fit-frame))
-    (emacs-anki--handle-error data)))
-
-(defun emacs-anki--handle-answered (data)
-  "Handle an `answer' response in DATA."
-  (if (eq (alist-get 'ok data) t)
-      (let ((card (alist-get 'card data))
-            (msg (alist-get 'message data))
-            (timer-close (and emacs-anki-close-after-timer-review
-                              emacs-anki--timer-review)))
-        (cond
-         (timer-close
-          (emacs-anki--finish "Timer review complete."))
-         (card
-          (emacs-anki--show-card card))
-         (t
-          (emacs-anki--finish (or msg "Review finished.")))))
-    (if (alist-get 'stale data)
-        (progn
-          (message "Anki changed cards; reloading the review popup")
-          (emacs-anki-refresh))
-      (emacs-anki--handle-error data))))
-
-(defun emacs-anki--handle-error (data)
-  "Display the error contained in DATA."
-  (let ((err (or (alist-get 'error data) "Unknown AnkiConnect error.")))
-    (if (emacs-anki--display-active-p)
-        (progn
-          (setq emacs-anki--revealed nil)
-          (emacs-anki--render-error err))
-      (progn
-        (setq emacs-anki--timer-review nil)
-        (message "Anki review: %s" err)))))
-
-(defun emacs-anki--finish (msg)
-  "Close the review popup and report MSG."
-  (emacs-anki--close-display)
-  (message "Anki review: %s" msg))
-
-;; ---------------------------------------------------------------------------
-;; Python helper process
-
-(defun emacs-anki--child-environment ()
-  "Return a process environment for the Python helper."
-  (let ((env (copy-sequence process-environment)))
-    (setq env (cons (concat "EMACS_ANKI_KEY=" (or emacs-anki-key "")) env))
-    (setq env (cons "PYTHONIOENCODING=utf-8" env))
-    env))
-
-(defun emacs-anki--command (args)
-  "Build the Python command line for ARGS."
-  (append (list emacs-anki-python-command
-                emacs-anki-python-file
-                "--url" emacs-anki-url
-                "--deck" emacs-anki-deck
-                "--timeout" (number-to-string emacs-anki-connect-timeout))
-          (when emacs-anki-mute-audio
-            '("--mute"))
-          args))
-
-(defun emacs-anki--request (args callback)
-  "Run the Python helper with ARGS and call CALLBACK with parsed JSON.
-
-CALLBACK always receives an alist.  Successful responses have `ok' set to t;
-failures have it set to nil and an `error' string."
-  (if emacs-anki--busy
-      (message "Anki review: still waiting for Anki")
-    (let* ((outbuf (generate-new-buffer " *emacs-anki-stdout*"))
-           (errbuf (generate-new-buffer " *emacs-anki-stderr*"))
-           (env (emacs-anki--child-environment))
-           (cmd (emacs-anki--command args))
-           (proc nil)
-           (timer nil))
-      (condition-case err
-          (let ((process-environment env))
-            (setq proc
-                  (make-process
-                   :name "emacs-anki-helper"
-                   :buffer outbuf
-                   :stderr errbuf
-                   :command cmd
-                   :coding 'utf-8-unix
-                   :connection-type 'pipe
-                   :noquery t
-                   :sentinel #'ignore)))
-        (error
-         (kill-buffer outbuf)
-         (kill-buffer errbuf)
-         (funcall callback
-                  (list (cons 'ok nil)
-                        (cons 'error
-                              (format "Cannot start the Python helper: %s"
-                                      (error-message-string err)))))))
-
-      (when proc
-        (setq emacs-anki--busy t
-              emacs-anki--process proc)
-        (process-put proc 'emacs-anki-output outbuf)
-        (process-put proc 'emacs-anki-error errbuf)
-        (process-put proc 'emacs-anki-callback callback)
-        (set-process-sentinel proc #'emacs-anki--sentinel)
-        (setq timer
-              (run-at-time
-               (+ (max 1 emacs-anki-connect-timeout) emacs-anki--process-grace)
-               nil
-               (lambda ()
-                 (when (process-live-p proc)
-                   (process-put proc 'emacs-anki-timed-out t)
-                   (delete-process proc)))))
-        (process-put proc 'emacs-anki-timer timer)))))
-
-(defun emacs-anki--sentinel (proc _event)
-  "Handle the completion of helper process PROC."
-  (when (memq (process-status proc) '(exit signal))
-    (let ((timer (process-get proc 'emacs-anki-timer)))
-      (when (timerp timer)
-        (cancel-timer timer)))
-
-    (let* ((outbuf (process-get proc 'emacs-anki-output))
-           (errbuf (process-get proc 'emacs-anki-error))
-           (callback (process-get proc 'emacs-anki-callback))
-           (cancelled (process-get proc 'emacs-anki-cancelled))
-           (timed-out (process-get proc 'emacs-anki-timed-out))
-           (current (eq proc emacs-anki--process))
-           (stdout (if (buffer-live-p outbuf)
-                       (with-current-buffer outbuf
-                         (buffer-substring-no-properties (point-min) (point-max)))
-                     ""))
-           (stderr (if (buffer-live-p errbuf)
-                       (with-current-buffer errbuf
-                         (buffer-substring-no-properties (point-min) (point-max)))
-                     ""))
-           (data nil))
-
-      (when current
-        (setq emacs-anki--busy nil
-              emacs-anki--process nil))
-
-      (unless cancelled
-        (setq data
-              (cond
-               (timed-out
-                (list (cons 'ok nil)
-                      (cons 'error
-                            (format "No response from AnkiConnect within %s seconds. \
-Is Anki busy or showing a dialog?"
-                                    (+ (max 1 emacs-anki-connect-timeout)
-                                       emacs-anki--process-grace)))))
-               (t
-                (emacs-anki--parse-output proc stdout stderr))))
-        (when (and data callback current)
-          (funcall callback data)))
-
-      (when (buffer-live-p outbuf) (kill-buffer outbuf))
-      (when (buffer-live-p errbuf) (kill-buffer errbuf)))))
-
-(defun emacs-anki--parse-output (proc stdout stderr)
-  "Parse STDOUT from PROC, falling back to STDERR and the exit status."
-  (let ((data nil)
-        (stderr (string-trim (or stderr ""))))
-    (when (and stdout (not (string-empty-p (string-trim stdout))))
-      (setq data
-            (condition-case nil
-                (json-parse-string stdout
-                                   :object-type 'alist
-                                   :array-type 'list
-                                   :null-object nil
-                                   :false-object nil)
-              (error nil))))
-
-    (if (and (listp data)
-             (assq 'ok data)
-             (alist-get 'ok data))
-        data
-      (let ((base (cond
-                   ((and (listp data) (assq 'ok data))
-                    (or (alist-get 'error data) "Anki request failed."))
-                   ((not (zerop (process-exit-status proc)))
-                    (format "The Python helper exited with status %s."
-                            (process-exit-status proc)))
-                   (t
-                    "The Python helper returned no usable JSON."))))
-        (when (and stderr (not (string-empty-p stderr)))
-          (let ((lines (split-string stderr "\n" t)))
-            (setq base
-                  (concat base " "
-                          (string-join (last lines (min 3 (length lines))) " ")))))
-        (list (cons 'ok nil) (cons 'error base))))))
-
-(defun emacs-anki--cancel-request ()
-  "Cancel the currently running helper, if any."
-  (when (process-live-p emacs-anki--process)
-    (process-put emacs-anki--process 'emacs-anki-cancelled t)
-    (delete-process emacs-anki--process))
-  (setq emacs-anki--busy nil
-        emacs-anki--process nil))
-
-(defun emacs-anki--on-frame-deleted (frame)
-  "Reset review state when the popup FRAME is deleted externally.
-
-Without this, `emacs-anki--frame' can keep pointing at a dead frame while a
-request is still running.  The callback would then resurrect the popup or
-operate on stale state."
-  (when (eq frame emacs-anki--frame)
-    (emacs-anki--cancel-focus-timer)
-    (setq emacs-anki--frame nil
-          emacs-anki--frame-focused nil
-          emacs-anki--card nil
-          emacs-anki--revealed nil
-          emacs-anki--timer-review nil)
-    (emacs-anki--cancel-request)))
-
-;; ---------------------------------------------------------------------------
-;; Display backends and rendering
-
-(defun emacs-anki--ensure-buffer ()
-  "Create or prepare the review buffer and return it."
-  (unless (buffer-live-p emacs-anki--buffer)
-    (setq emacs-anki--buffer (get-buffer-create " *emacs-anki-review*")))
-  (with-current-buffer emacs-anki--buffer
-    (unless (derived-mode-p 'emacs-anki-review-mode)
-      (emacs-anki-review-mode)))
-  emacs-anki--buffer)
-
-(defun emacs-anki--display-active-p ()
-  "Return non-nil if a usable review popup is currently visible."
-  (if (display-graphic-p)
-      (and (frame-live-p emacs-anki--frame)
-           (eq (frame-visible-p emacs-anki--frame) t)
-           (buffer-live-p emacs-anki--buffer)
-           (eq (window-buffer (frame-root-window emacs-anki--frame))
-               emacs-anki--buffer))
-    (and emacs-anki--minibuffer-active
-         (buffer-live-p emacs-anki--buffer))))
-
-(defun emacs-anki--review-display-frame ()
-  "Return the frame displaying the active review, or nil."
-  (if (display-graphic-p)
-      emacs-anki--frame
-    emacs-anki--display-frame))
-
-(defun emacs-anki--cancel-focus-timer ()
-  "Cancel the pending focus-loss timer, if any."
-  (when (timerp emacs-anki--focus-timer)
-    (cancel-timer emacs-anki--focus-timer))
-  (setq emacs-anki--focus-timer nil))
-
-(defun emacs-anki--review-unfocused-p ()
-  "Return non-nil if the active review has lost input focus."
-  (and emacs-anki--frame-focused
-       (fboundp 'frame-focus-state)
-       (let ((frame (emacs-anki--review-display-frame)))
-         (and (frame-live-p frame)
-              (null (frame-focus-state frame))))))
-
-(defun emacs-anki--close-review ()
-  "Close the active review without reporting anything."
-  (when (emacs-anki--display-active-p)
-    (emacs-anki--cancel-request)
-    (emacs-anki--close-display)))
-
-(defun emacs-anki--dismiss-on-focus-loss ()
-  "Close the review because its frame no longer has input focus."
-  (when (emacs-anki--display-active-p)
-    (let ((emacs-anki--closing-for-focus-loss t))
-      (emacs-anki--close-review))
-    (message "Anki review closed because it lost focus")))
-
-(defun emacs-anki--maybe-dismiss-on-focus-loss ()
-  "Close the review if it is still unfocused."
-  (setq emacs-anki--focus-timer nil)
-  (when (emacs-anki--review-unfocused-p)
-    (emacs-anki--dismiss-on-focus-loss)))
-
-(defun emacs-anki--schedule-focus-dismiss ()
-  "Arrange to close the review shortly after it loses focus."
-  (unless (timerp emacs-anki--focus-timer)
-    (setq emacs-anki--focus-timer
-          (run-at-time 0.1 nil
-                       #'emacs-anki--maybe-dismiss-on-focus-loss))))
-
-(defun emacs-anki--after-focus-change ()
-  "Track focus of the review frame and close the review when it is lost."
-  (when (emacs-anki--display-active-p)
-    (let ((frame (emacs-anki--review-display-frame)))
-      (when (and (frame-live-p frame)
-                 (fboundp 'frame-focus-state))
-        (let ((state (frame-focus-state frame)))
-          (cond
-           ((eq state t)
-            (setq emacs-anki--frame-focused t)
-            (emacs-anki--cancel-focus-timer))
-           ((and emacs-anki--frame-focused (null state))
-            (emacs-anki--schedule-focus-dismiss))))))))
-
-(defun emacs-anki--ensure-frame ()
-  "Create the GUI review child frame if needed and return it."
-  (unless (display-graphic-p)
-    (user-error "Child frames require graphical Emacs"))
-  (emacs-anki--ensure-buffer)
-  (unless (frame-live-p emacs-anki--frame)
-    (let* ((parent (selected-frame))
-           (background (face-background 'default parent))
-           (foreground (face-foreground 'default parent))
-           (buffer emacs-anki--buffer)
-           (frame (make-frame
-                   `((parent-frame . ,parent)
-                     (name . "emacs-anki-review")
-                     (width . ,(max 30 emacs-anki-frame-width))
-                     (height . ,(max 3 emacs-anki-frame-min-height))
-                     (minibuffer . nil)
-                     (undecorated . t)
-                     (no-special-glyphs . t)
-                     (skip-taskbar . t)
-                     (tool-bar-lines . 0)
-                     (menu-bar-lines . 0)
-                     (tab-bar-lines . 0)
-                     (vertical-scroll-bars . nil)
-                     (horizontal-scroll-bars . nil)
-                     (left-fringe . 0)
-                     (right-fringe . 0)
-                     (internal-border-width . 1)
-                     (border-width . 1)
-                     (border-color . ,foreground)
-                     (background-color . ,background)
-                     (foreground-color . ,foreground)
-                     (visibility . nil)
-                     (no-accept-focus . nil)))))
-      (setq emacs-anki--frame frame
-            emacs-anki--parent-frame parent
-            emacs-anki--buffer buffer)))
-  (let ((window (frame-root-window emacs-anki--frame)))
-    (unless (eq (window-buffer window) emacs-anki--buffer)
-      (set-window-buffer window emacs-anki--buffer))
-    (set-frame-selected-window emacs-anki--frame window))
-  emacs-anki--frame)
-
-(defun emacs-anki--minibuffer-card-text ()
-  "Return the compact review text shown in the echo area."
-  (let* ((card emacs-anki--card)
-         (revealed emacs-anki--revealed)
-         (question (alist-get 'question card))
-         (answer (alist-get 'answer card))
-         (meta (string-join
-                (seq-filter
-                 (lambda (part) (and part (not (string-empty-p part))))
-                 (list (alist-get 'deck card)
-                       (alist-get 'model card)
-                       (alist-get 'template card)))
-                "  |  ")))
-    (concat
-     (propertize
-      (if revealed
-          "[1] Again   [3] Good   [q] dismiss   [g] refresh"
-        "[SPC] show answer   [1] Again   [3] Good   [q] dismiss")
-      'face 'emacs-anki-controls-face)
-     (when (not (string-empty-p meta))
-       (concat "\n" (propertize meta 'face 'emacs-anki-meta-face)))
-     "\n\n"
-     (propertize
-      (if (and question (not (string-empty-p question)))
-          question
-        "(the question is empty)")
-      'face 'emacs-anki-question-face)
-     (when revealed
-       (concat
-        "\n\n"
-        (propertize "Answer" 'face 'emacs-anki-answer-heading-face)
-        "\n"
-        (propertize
-         (if (and answer (not (string-empty-p answer)))
-             answer
-           "(the answer is empty)")
-         'face 'emacs-anki-answer-face))))))
-
-(defun emacs-anki--display-minibuffer-card (&optional text)
-  "Show the terminal review in the echo area.
-TEXT overrides the compact card text, for error messages."
-  (when (buffer-live-p emacs-anki--buffer)
-    (setq emacs-anki--minibuffer-text
-          (or text (emacs-anki--minibuffer-card-text)))
-    (message "%s" emacs-anki--minibuffer-text)))
-
-(defun emacs-anki--disarm-minibuffer-keys ()
-  "Remove the terminal review keymap, if installed."
-  (let ((emacs-anki--minibuffer-disarming t))
-    (when (functionp emacs-anki--minibuffer-exit-function)
-      (funcall emacs-anki--minibuffer-exit-function))
-    (setq emacs-anki--minibuffer-exit-function nil)))
-
-(defun emacs-anki--minibuffer-keep-p ()
-  "Return non-nil when the next command is a terminal review command.
-
-This lets `set-transient-map' keep the review keys after a review command
-but drop them as soon as the user does something unrelated, so ordinary
-typing and the minibuffer are not captured."
-  (and emacs-anki--minibuffer-active
-       (memq this-command
-             '(emacs-anki-show-answer
-               emacs-anki-again
-               emacs-anki-hard
-               emacs-anki-good
-               emacs-anki-easy
-               emacs-anki-refresh
-               emacs-anki-dismiss))))
-
-(defun emacs-anki--arm-minibuffer-keys ()
-  "Install the review keymap for the echo-area review."
-  (emacs-anki--disarm-minibuffer-keys)
-  (setq emacs-anki--minibuffer-exit-function
-        (set-transient-map
-         emacs-anki-minibuffer-map
-         #'emacs-anki--minibuffer-keep-p
-         (lambda ()
-           (setq emacs-anki--minibuffer-exit-function nil)
-           ;; The map also exits when an unrelated command is run.  Treat
-           ;; that as losing focus and close the echo-area review.
-           (unless emacs-anki--minibuffer-disarming
-             (when emacs-anki--minibuffer-active
-               (emacs-anki--close-review)
-               (message "Anki review closed")))))))
-
-(defun emacs-anki--show-card (card)
-  "Display CARD in the review popup."
-  (let ((new-popup (not (emacs-anki--display-active-p))))
-    (setq emacs-anki--card card
-          emacs-anki--revealed nil)
-    (emacs-anki--ensure-buffer)
-    (if (display-graphic-p)
-        (progn
-          (emacs-anki--render)
-          (emacs-anki--ensure-frame)
-          (emacs-anki--fit-frame)
-          (when new-popup
-            (setq emacs-anki--frame-focused nil)
-            (emacs-anki--position-frame)
-            (make-frame-visible emacs-anki--frame)
-            (emacs-anki--focus-display)))
-      (setq emacs-anki--minibuffer-active t
-            emacs-anki--display-frame (selected-frame)
-            emacs-anki--frame-focused t)
-      (emacs-anki--render))))
-
-(defun emacs-anki--render ()
-  "Render the current card, respecting `emacs-anki--revealed'."
-  (when (buffer-live-p emacs-anki--buffer)
-    (with-current-buffer emacs-anki--buffer
-      (let ((inhibit-read-only t)
-            (card emacs-anki--card)
-            (revealed emacs-anki--revealed))
-        (erase-buffer)
-        (insert (propertize " Anki review  " 'face 'emacs-anki-header-face))
-        (insert (propertize
-                 (if revealed
-                     "[1] Again   [3] Good   [q] dismiss   [g] refresh"
-                   "[SPC] show answer   [1] Again   [3] Good   [q] dismiss")
-                 'face 'emacs-anki-controls-face))
-        (insert "\n")
-        (let ((deck (alist-get 'deck card))
-              (model (alist-get 'model card))
-              (template (alist-get 'template card)))
-          (insert (propertize
-                   (string-join
-                    (seq-filter (lambda (part) (and part (not (string-empty-p part))))
-                                (list deck model template))
-                    "  |  ")
-                   'face 'emacs-anki-meta-face))
-          (insert "\n"))
-        (insert (propertize (make-string 34 ?─) 'face 'emacs-anki-meta-face))
-        (insert "\n\n")
-        (let ((question (alist-get 'question card)))
-          (insert (propertize
-                   (if (and question (not (string-empty-p question)))
-                       question
-                     "(the question is empty)")
-                   'face 'emacs-anki-question-face)))
-        (when revealed
-          (insert "\n\n")
-          (insert (propertize "Answer" 'face 'emacs-anki-answer-heading-face))
-          (insert "\n")
-          (let ((answer (alist-get 'answer card)))
-            (insert (propertize
-                     (if (and answer (not (string-empty-p answer)))
-                         answer
-                       "(the answer is empty)")
-                     'face 'emacs-anki-answer-face))))
-        (goto-char (point-min))))
-    (when emacs-anki--minibuffer-active
-      (emacs-anki--display-minibuffer-card)
-      (emacs-anki--arm-minibuffer-keys))))
-
-(defun emacs-anki--render-error (err)
-  "Render ERR in the review popup."
-  (when (buffer-live-p emacs-anki--buffer)
-    (with-current-buffer emacs-anki--buffer
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert (propertize " Anki review  " 'face 'emacs-anki-header-face))
-        (insert (propertize "[g] retry   [q] dismiss"
-                            'face 'emacs-anki-controls-face))
-        (insert "\n\n")
-        (insert (propertize "The Anki request failed"
-                            'face 'emacs-anki-answer-heading-face))
-        (insert "\n\n")
-        (insert (propertize (or err "Unknown error.")
-                            'face 'emacs-anki-error-face))
-        (goto-char (point-min))))
-    (if emacs-anki--minibuffer-active
-        (progn
-          (emacs-anki--display-minibuffer-card
-           (with-current-buffer emacs-anki--buffer
-             (buffer-string)))
-          (emacs-anki--arm-minibuffer-keys))
-      (emacs-anki--fit-frame))))
-
-(defun emacs-anki--fit-frame ()
-  "Resize the graphical review popup to fit its contents."
-  (when (display-graphic-p)
-    (emacs-anki--fit-graphical-frame)))
-
-(defun emacs-anki--fit-graphical-frame ()
-  "Resize the GUI review frame to fit its contents."
-  (when (frame-live-p emacs-anki--frame)
-    (let* ((frame emacs-anki--frame)
-           (window (frame-root-window frame))
-           (width (max 30 emacs-anki-frame-width))
-           (char-width (max 1 (frame-char-width frame)))
-           (char-height (max 1 (frame-char-height frame)))
-           (x-limit (* width char-width)))
-      ;; Set the requested width first; `window-text-pixel-size' then wraps
-      ;; long lines at the same width the frame will use.
-      (set-frame-size frame width (max 3 emacs-anki-frame-min-height))
-      (let* ((size (window-text-pixel-size window nil nil x-limit nil))
-             (lines (ceiling (cdr size) (float char-height)))
-             (height (max emacs-anki-frame-min-height
-                          (min emacs-anki-frame-max-height
-                               (+ lines 1)))))
-        (set-frame-size frame width height)))))
-
-(defun emacs-anki--position-frame ()
-  "Place the review frame just below point, keeping it on screen."
-  (when (frame-live-p emacs-anki--frame)
-    (let* ((frame emacs-anki--frame)
-           (parent (or (frame-parent frame) emacs-anki--parent-frame))
-           (point-pos (window-absolute-pixel-position))
-           (x (or (car-safe point-pos) 20))
-           (y (or (cdr-safe point-pos) 20))
-           (frame-width (frame-pixel-width frame))
-           (frame-height (frame-pixel-height frame))
-           (parent-width (if (frame-live-p parent)
-                             (frame-pixel-width parent)
-                           (display-pixel-width)))
-           (parent-height (if (frame-live-p parent)
-                              (frame-pixel-height parent)
-                            (display-pixel-height)))
-           (gap (if (frame-live-p parent)
-                    (frame-char-height parent)
-                  16))
-           (x (max 0 (min x (- parent-width frame-width))))
-           (y (if (> (+ y gap frame-height) parent-height)
-                  (max 0 (- y frame-height))
-                (+ y gap))))
-      (set-frame-position frame x y))))
-
-(defun emacs-anki--focus-display ()
-  "Give the review popup keyboard focus when configured to do so."
-  (if (display-graphic-p)
-      (when emacs-anki-focus-on-popup
-        (when (frame-live-p emacs-anki--frame)
-          (condition-case nil
-              (select-frame-set-input-focus emacs-anki--frame)
-            (error
-             (condition-case nil
-                 (x-focus-frame emacs-anki--frame)
-               (error nil))))))
-    (when emacs-anki--minibuffer-active
-      (emacs-anki--display-minibuffer-card)
-      (emacs-anki--arm-minibuffer-keys))))
-
-(defun emacs-anki--close-graphical-frame ()
-  "Delete the GUI review child frame and restore focus to its parent."
-  (let ((frame emacs-anki--frame)
-        (parent emacs-anki--parent-frame))
-    (setq emacs-anki--frame nil)
-    (when (frame-live-p frame)
-      (condition-case nil
-          (delete-frame frame t)
-        (error nil))
-      ;; Do not steal focus back to the parent when the popup is closing
-      ;; because the user deliberately moved focus elsewhere.
-      (when (and (frame-live-p parent)
-                 (not emacs-anki--closing-for-focus-loss)
-                 (not (eq parent frame)))
-        (condition-case nil
-            (select-frame-set-input-focus parent)
-          (error nil))))))
-
-(defun emacs-anki--close-minibuffer ()
-  "Clear the echo-area review and remove its keymap."
-  (setq emacs-anki--minibuffer-active nil
-        emacs-anki--minibuffer-text nil)
-  (emacs-anki--disarm-minibuffer-keys)
-  (message nil))
-
-(defun emacs-anki--close-display ()
-  "Close whichever review popup backend is active."
-  (if (display-graphic-p)
-      (emacs-anki--close-graphical-frame)
-    (emacs-anki--close-minibuffer))
-  (emacs-anki--cancel-focus-timer)
-  (setq emacs-anki--frame-focused nil
-        emacs-anki--display-frame nil
-        emacs-anki--card nil
-        emacs-anki--revealed nil
-        emacs-anki--timer-review nil))
-
-;; ---------------------------------------------------------------------------
-;; Review mode and keys
 
 (defvar emacs-anki-review-mode-map
   (let ((map (make-sparse-keymap)))
@@ -1104,31 +962,20 @@ typing and the minibuffer are not captured."
     (define-key map (kbd "C-v") #'scroll-up-command)
     (define-key map (kbd "M-v") #'scroll-down-command)
     map)
-  "Keymap used in the Anki review popup.")
+  "Keymap for `emacs-anki-review-mode'.")
 
 (define-derived-mode emacs-anki-review-mode special-mode "Anki-Review"
-  "Major mode for the Anki review popup."
-  (setq buffer-read-only t
-        cursor-type nil
-        mode-line-format nil
-        truncate-lines nil
-        word-wrap t
-        indicate-empty-lines nil
-        display-line-numbers nil
-        header-line-format nil)
-  (setq-local buffer-undo-list t))
+  "Major mode for reviewing Anki cards.
 
-(add-hook 'delete-frame-functions #'emacs-anki--on-frame-deleted)
+\\{emacs-anki-review-mode-map}"
+  (setq-local truncate-lines nil)
+  (setq-local word-wrap t)
+  (setq-local cursor-type nil)
+  (visual-line-mode 1)
+  (setq buffer-read-only t))
 
-(defvar emacs-anki--focus-tracking-installed nil
-  "Non-nil once focus tracking has been added.")
-
-(unless emacs-anki--focus-tracking-installed
-  (when (and (boundp 'after-focus-change-function)
-             (fboundp 'frame-focus-state))
-    (add-function :after after-focus-change-function
-                  #'emacs-anki--after-focus-change)
-    (setq emacs-anki--focus-tracking-installed t)))
+(defalias 'emacs-anki-mode #'emacs-anki-timer-mode)
+(defalias 'emacs-anki-review-now #'emacs-anki-now)
 
 (provide 'emacs-anki)
 ;;; emacs-anki.el ends here

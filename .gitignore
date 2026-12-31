@@ -1,4 +1,5 @@
+*.elc
+*~
 __pycache__/
 *.py[cod]
-*.elc
-.agent-shell/*
+.agent-shell/
