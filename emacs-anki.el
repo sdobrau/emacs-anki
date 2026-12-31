@@ -123,7 +123,8 @@ This applies when `emacs-anki-side-window-side' is `left' or `right'."
 
 (defcustom emacs-anki-side-window-height 20
   "Maximum height in lines of a top or bottom review side window.
-The window is fitted to its contents up to this height."
+The window grows to fit its contents up to this height, but never
+shrinks below its current height while it is open."
   :type 'integer)
 
 (defcustom emacs-anki-focus-on-popup t
@@ -745,13 +746,18 @@ a review is open, refresh it against the new deck."
             (preserve-size . (nil . t)))))))
 
 (defun emacs-anki--fit-side-window (window)
-  "Fit WINDOW to its contents when it is a top or bottom side window."
+  "Fit WINDOW to its contents when it is a top or bottom side window.
+The window may grow up to `emacs-anki-side-window-height', but never
+shrinks below its current height."
   (when (and (window-live-p window)
              (memq (emacs-anki--side-window-side) '(top bottom)))
     (condition-case nil
-        (fit-window-to-buffer window
-                              (max 3 emacs-anki-side-window-height)
-                              (max 3 (min 5 emacs-anki-side-window-height)))
+        (let* ((current (window-total-height window))
+               (max-height (max current
+                                (max 3 emacs-anki-side-window-height)))
+               (min-height (max current
+                                (max 3 (min 5 emacs-anki-side-window-height)))))
+          (fit-window-to-buffer window max-height min-height))
       (error nil))))
 
 (defun emacs-anki--refit-review-side-window ()

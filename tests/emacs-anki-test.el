@@ -207,6 +207,25 @@
   (let ((emacs-anki-side-window-side 'diagonal))
     (should (eq (alist-get 'side (emacs-anki--side-window-action)) 'right))))
 
+(ert-deftest emacs-anki-test-top-bottom-side-window-never-shrinks ()
+  "Top and bottom side windows grow with content but never shrink."
+  (dolist (case '((12 (20 12))
+                  (30 (30 30))
+                  (4 (20 5))))
+    (let ((emacs-anki-side-window-side 'bottom)
+          (emacs-anki-side-window-height 20)
+          (current-height (car case))
+          (expected (cadr case))
+          (fit-args nil))
+      (cl-letf (((symbol-function 'window-live-p) (lambda (_window) t))
+                ((symbol-function 'window-total-height)
+                 (lambda (_window) current-height))
+                ((symbol-function 'fit-window-to-buffer)
+                 (lambda (_window &optional max-height min-height &rest _args)
+                   (setq fit-args (list max-height min-height)))))
+        (emacs-anki--fit-side-window 'fake-window)
+        (should (equal fit-args expected))))))
+
 (ert-deftest emacs-anki-test-timer-mode-starts-and-stops ()
   "Enabling the timer mode starts the timer, disabling stops it."
   (let ((started 0)

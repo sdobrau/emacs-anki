@@ -98,8 +98,8 @@ default), `left`, `top`, or `bottom`:
 ```
 
 Left and right side windows use `emacs-anki-side-window-width`; top and bottom
-side windows are fitted to their contents up to
-`emacs-anki-side-window-height`.
+side windows grow to fit their contents up to
+`emacs-anki-side-window-height` and never shrink while open.
 
 ## Options
 
