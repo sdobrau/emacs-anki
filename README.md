@@ -76,13 +76,15 @@ keys work directly.  The dedicated buffer uses the same keys.
 | `2`         | Hard                                        |
 | `3`         | Good                                        |
 | `4`         | Easy                                        |
+| `s`         | Suspend the current card                    |
 | `g`         | Rebuild the queue and restart the session   |
 | `C-v`/`M-v` | Scroll a long card                          |
 | `q`         | Dismiss the review                          |
 
 Ratings work from the question side.  If
 `emacs-anki-require-answer-reveal` is non-nil, the rating keys are rejected
-until `SPC` has revealed the answer.
+until `SPC` has revealed the answer.  Pressing `s` suspends the current card
+in Anki and advances to the next one.
 
 `M-x emacs-anki-now` displays the review in a side window immediately.
 `M-x emacs-anki-timer-mode` starts a repeating timer.  When it fires, Emacs

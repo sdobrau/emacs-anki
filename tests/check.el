@@ -64,6 +64,7 @@
                    ("2" . emacs-anki-hard)
                    ("3" . emacs-anki-good)
                    ("4" . emacs-anki-easy)
+                   ("s" . emacs-anki-suspend)
                    ("q" . emacs-anki-dismiss)
                    ("g" . emacs-anki-refresh)))
   (let ((key (car binding))

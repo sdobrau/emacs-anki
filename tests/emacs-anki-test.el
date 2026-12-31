@@ -168,6 +168,8 @@
               #'emacs-anki-good))
   (should (eq (lookup-key emacs-anki-review-mode-map (kbd "4"))
               #'emacs-anki-easy))
+  (should (eq (lookup-key emacs-anki-review-mode-map (kbd "s"))
+              #'emacs-anki-suspend))
   (should (eq (lookup-key emacs-anki-review-mode-map (kbd "SPC"))
               #'emacs-anki-show-answer)))
 
@@ -633,6 +635,67 @@
       (emacs-anki--close-other-review-windows)
       (should (member '(delete side-window) closed))
       (should (member '(quit normal-window) closed)))))
+
+(ert-deftest emacs-anki-test-suspend-calls-api-and-advances ()
+  "Suspending sends the current card ID to Anki and advances."
+  (let ((requests nil)
+        (advanced nil))
+    (cl-letf (((symbol-function 'emacs-anki--request)
+               (lambda (action &optional params)
+                 (push (list action params) requests)
+                 t))
+              ((symbol-function 'emacs-anki--advance)
+               (lambda () (setq advanced t))))
+      (with-temp-buffer
+        (emacs-anki-review-mode)
+        (setq emacs-anki--card (emacs-anki-test--card 42)
+              emacs-anki--answer-shown t
+              emacs-anki--timer-review nil
+              emacs-anki--suspended 0
+              emacs-anki--suspended-ids (make-hash-table :test #'eql))
+        (emacs-anki-suspend)
+        (should advanced)
+        (should (equal (car (car requests)) "suspend"))
+        (let ((params (nth 1 (car requests))))
+          (should (equal (aref (alist-get 'cards params) 0) 42)))
+        (should (= emacs-anki--suspended 1))
+        (should (gethash 42 emacs-anki--suspended-ids))
+        (should (null emacs-anki--card))
+        (should (= emacs-anki--reviewed 0))))))
+
+(ert-deftest emacs-anki-test-suspend-rejected-keeps-card ()
+  "A rejected suspend keeps the card and displays the error."
+  (cl-letf (((symbol-function 'emacs-anki--request)
+             (lambda (_action &optional _params) :json-false)))
+    (with-temp-buffer
+      (emacs-anki-review-mode)
+      (setq emacs-anki--card (emacs-anki-test--card 42)
+            emacs-anki--answer-shown t
+            emacs-anki--timer-review nil
+            emacs-anki--suspended 0
+            emacs-anki--suspended-ids (make-hash-table :test #'eql))
+      (emacs-anki-suspend)
+      (should (equal (alist-get 'cardId emacs-anki--card) 42))
+      (should (= emacs-anki--suspended 0))
+      (should (string-match-p "could not suspend" (buffer-string))))))
+
+(ert-deftest emacs-anki-test-refill-skips-suspended ()
+  "Auto-refill does not bring back cards suspended in this session."
+  (with-temp-buffer
+    (emacs-anki-review-mode)
+    (setq emacs-anki--answered-ids (make-hash-table :test #'eql)
+          emacs-anki--failed-ids (make-hash-table :test #'eql)
+          emacs-anki--suspended-ids (make-hash-table :test #'eql)
+          emacs-anki--reviewed 1)
+    (puthash 1 t emacs-anki--suspended-ids)
+    (cl-letf (((symbol-function 'emacs-anki--find-cards)
+               (lambda () '(1 2)))
+              ((symbol-function 'emacs-anki--request)
+               (lambda (_action &optional _params)
+                 (error "cardsInfo should not be needed for suspended cards"))))
+      (should (emacs-anki--refill-queue))
+      (should (equal emacs-anki--queue '(2)))
+      (should (= emacs-anki--total 2)))))
 
 (provide 'emacs-anki-test)
 ;;; emacs-anki-test.el ends here

@@ -85,6 +85,7 @@ def seed(url, deck):
     notes = [
         ("<p>Integration Question 1</p>", "<p>Integration Answer 1</p>"),
         ("<p>Integration Question 2</p>", "<p>Integration Answer 2</p>"),
+        ("<p>Integration Question 3</p>", "<p>Integration Answer 3</p>"),
     ]
     note_ids = []
     for front, back in notes:
@@ -121,7 +122,11 @@ def cleanup(url, deck):
 
 
 def check_deck(url, deck):
-    cards = request(url, "findCards", {"query": f'deck:"{deck}" is:new'})
+    cards = request(
+        url,
+        "findCards",
+        {"query": f'deck:"{deck}" is:new -is:suspended'},
+    )
     if cards:
         raise RuntimeError(f"cards still new after review: {cards}")
 

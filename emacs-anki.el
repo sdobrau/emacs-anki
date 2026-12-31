@@ -164,6 +164,12 @@ click or select it before using the review keys."
 (defvar-local emacs-anki--failed-ids nil
   "Hash table of card IDs whose details could not be loaded.")
 
+(defvar-local emacs-anki--suspended-ids nil
+  "Hash table of card IDs suspended during this session.")
+
+(defvar-local emacs-anki--suspended 0
+  "Number of cards suspended in this session.")
+
 (defvar-local emacs-anki--last-error nil
   "Most recent error message to display in the review buffer.")
 
@@ -363,25 +369,29 @@ Signal an error on a connection, HTTP, or API error."
       t)
      (t nil))))
 
+(defun emacs-anki--card-skipped-p (card-id)
+  "Return non-nil when CARD-ID failed to load or was suspended."
+  (or (and (hash-table-p emacs-anki--failed-ids)
+           (gethash card-id emacs-anki--failed-ids))
+      (and (hash-table-p emacs-anki--suspended-ids)
+           (gethash card-id emacs-anki--suspended-ids))))
+
 (defun emacs-anki--filter-refill-cards (cards)
   "Filter CARDS returned by a refill search.
-Skip cards that failed to load and cards already answered in this
-session unless Anki currently considers them due."
-  (let* ((failed emacs-anki--failed-ids)
-         (answered emacs-anki--answered-ids)
+Skip cards that failed to load, were suspended, and cards already
+answered in this session unless Anki currently considers them due."
+  (let* ((answered emacs-anki--answered-ids)
          (unanswered
           (seq-filter
            (lambda (card-id)
-             (and (not (and (hash-table-p failed)
-                            (gethash card-id failed)))
+             (and (not (emacs-anki--card-skipped-p card-id))
                   (not (and (hash-table-p answered)
                             (gethash card-id answered)))))
            cards))
          (answered-candidates
           (seq-filter
            (lambda (card-id)
-             (and (not (and (hash-table-p failed)
-                            (gethash card-id failed)))
+             (and (not (emacs-anki--card-skipped-p card-id))
                   (and (hash-table-p answered)
                        (gethash card-id answered))))
            cards)))
@@ -540,6 +550,9 @@ Return non-nil when at least one card was found."
             (if emacs-anki--answer-shown
                 " rate   "
               " rate blind   ")))
+  (when emacs-anki--card
+    (insert (propertize "s" 'face 'emacs-anki-key-face)
+            " suspend   "))
   (insert (propertize "g" 'face 'emacs-anki-key-face) " refresh   "
           (propertize "q" 'face 'emacs-anki-key-face) " quit\n"))
 
@@ -589,12 +602,18 @@ Return non-nil when at least one card was found."
               "Change `emacs-anki-deck' or `emacs-anki-query', "
               "then press g to try again.\n"))
      (t
-      (insert (propertize
-               (format "Review complete. %d card%s reviewed."
+      (let ((summary
+             (if (> emacs-anki--suspended 0)
+                 (format "%d card%s reviewed, %d suspended"
+                         emacs-anki--reviewed
+                         (if (= emacs-anki--reviewed 1) "" "s")
+                         emacs-anki--suspended)
+               (format "%d card%s reviewed"
                        emacs-anki--reviewed
-                       (if (= emacs-anki--reviewed 1) "" "s"))
-               'face 'emacs-anki-title-face)
-              "\n\n")
+                       (if (= emacs-anki--reviewed 1) "" "s")))))
+        (insert (propertize (format "Review complete. %s." summary)
+                            'face 'emacs-anki-title-face)
+                "\n\n"))
       (when (> failed 0)
         (insert (format "Skipped %d card%s that could not be loaded.\n\n"
                         failed (if (= failed 1) "" "s"))))
@@ -665,6 +684,8 @@ When PRESERVE-POSITION is non-nil, keep point and window start."
         emacs-anki--media-dir nil
         emacs-anki--answered-ids (make-hash-table :test #'eql)
         emacs-anki--failed-ids (make-hash-table :test #'eql)
+        emacs-anki--suspended-ids (make-hash-table :test #'eql)
+        emacs-anki--suspended 0
         emacs-anki--last-error nil)
   (setq emacs-anki--queue (emacs-anki--find-cards)
         emacs-anki--total (length emacs-anki--queue)
@@ -1021,6 +1042,30 @@ EASE is 1 (Again), 2 (Hard), 3 (Good), or 4 (Easy)."
         (emacs-anki--close-side-window "Card reviewed.")
       (emacs-anki--advance))))
 
+(defun emacs-anki--submit-suspend ()
+  "Suspend the current card and advance."
+  (unless emacs-anki--card
+    (user-error "There is no current card"))
+  (let* ((card-id (alist-get 'cardId emacs-anki--card))
+         (result (emacs-anki--request "suspend"
+                                      `((cards . ,(vector card-id))))))
+    (unless (eq result t)
+      (emacs-anki--fail
+       "Anki could not suspend card %s (it may already be suspended)"
+       card-id))
+    (unless (hash-table-p emacs-anki--suspended-ids)
+      (setq emacs-anki--suspended-ids (make-hash-table :test #'eql)))
+    (puthash card-id t emacs-anki--suspended-ids)
+    (setq emacs-anki--suspended (1+ (or emacs-anki--suspended 0))
+          emacs-anki--card nil
+          emacs-anki--answer-shown nil
+          emacs-anki--last-error nil)
+    (if (and emacs-anki--timer-review
+             emacs-anki-close-after-timer-review
+             (emacs-anki--side-window-live-p))
+        (emacs-anki--close-side-window "Card suspended.")
+      (emacs-anki--advance))))
+
 (defun emacs-anki--answer (ease)
   "Answer the current card with EASE, reporting API errors politely."
   (if (not (derived-mode-p 'emacs-anki-review-mode))
@@ -1031,6 +1076,24 @@ EASE is 1 (Again), 2 (Hard), 3 (Good), or 4 (Easy)."
           (user-error "No Anki review is open")))
     (condition-case err
         (emacs-anki--submit ease)
+      (error
+       (let ((message (error-message-string err)))
+         (setq emacs-anki--last-error message)
+         (emacs-anki--render t)
+         (message "Anki review: %s" message))))))
+
+;;;###autoload
+(defun emacs-anki-suspend ()
+  "Suspend the current card and move to the next one."
+  (interactive)
+  (if (not (derived-mode-p 'emacs-anki-review-mode))
+      (let ((buffer (emacs-anki--review-buffer)))
+        (if buffer
+            (with-current-buffer buffer
+              (emacs-anki-suspend))
+          (user-error "No Anki review is open")))
+    (condition-case err
+        (emacs-anki--submit-suspend)
       (error
        (let ((message (error-message-string err)))
          (setq emacs-anki--last-error message)
@@ -1066,6 +1129,7 @@ EASE is 1 (Again), 2 (Hard), 3 (Good), or 4 (Easy)."
     (define-key map (kbd "2") #'emacs-anki-hard)
     (define-key map (kbd "3") #'emacs-anki-good)
     (define-key map (kbd "4") #'emacs-anki-easy)
+    (define-key map (kbd "s") #'emacs-anki-suspend)
     (define-key map (kbd "g") #'emacs-anki-refresh)
     (define-key map (kbd "q") #'emacs-anki-dismiss)
     (define-key map (kbd "C-v") #'scroll-up-command)

@@ -41,8 +41,8 @@
     (emacs-anki-review-mode)
     (emacs-anki--start-session)
     (emacs-anki-integration--assert
-     (= emacs-anki--total 2)
-     "expected 2 cards in deck %s, got %s" deck emacs-anki--total)
+     (= emacs-anki--total 3)
+     "expected 3 cards in deck %s, got %s" deck emacs-anki--total)
     (emacs-anki-integration--assert
      emacs-anki--card
      "start-session did not load a card")
@@ -61,7 +61,7 @@
      (string-match-p "\\[1\\] Again" (buffer-string))
      "rating buttons missing after show-answer")
 
-    ;; Answer the first card Good, then the second Easy.
+    ;; Answer the first card Good, suspend the second, then answer the third.
     (emacs-anki-good)
     (emacs-anki-integration--assert
      (= emacs-anki--reviewed 1)
@@ -69,6 +69,24 @@
     (emacs-anki-integration--assert
      emacs-anki--card
      "queue did not advance to the second card")
+    (let ((suspended-id (alist-get 'cardId emacs-anki--card)))
+      (emacs-anki-suspend)
+      (emacs-anki-integration--assert
+       (= emacs-anki--suspended 1)
+       "expected one suspended card, got %s" emacs-anki--suspended)
+      (emacs-anki-integration--assert
+       (= emacs-anki--reviewed 1)
+       "suspending should not count as a review")
+      (let ((suspended
+             (emacs-anki--request
+              "findCards"
+              `((query . ,(format "cid:%s is:suspended" suspended-id))))))
+        (emacs-anki-integration--assert
+         (memq suspended-id suspended)
+         "card %s was not suspended in Anki: %S" suspended-id suspended)))
+    (emacs-anki-integration--assert
+     emacs-anki--card
+     "queue did not advance to the third card")
     (emacs-anki-easy)
     (emacs-anki-integration--assert
      (= emacs-anki--reviewed 2)
@@ -77,13 +95,15 @@
      (null emacs-anki--card)
      "card still present after reviewing the whole queue")
     (emacs-anki-integration--assert
-     (string-match-p "Review complete" (buffer-string))
-     "completion message missing"))
+     (string-match-p "Review complete. 2 cards reviewed, 1 suspended"
+                     (buffer-string))
+     "completion message missing or incomplete"))
 
-  ;; Verify Anki actually rescheduled both cards out of the new queue.
+  ;; Verify the reviewed cards left the new queue and the suspended one stayed.
   (let ((remaining (emacs-anki--request
                     "findCards"
-                    `((query . ,(format "deck:\"%s\" is:new" deck))))))
+                    `((query . ,(format "deck:\"%s\" is:new -is:suspended"
+                                        deck))))))
     (emacs-anki-integration--assert
      (null remaining)
      "cards still new after review: %S" remaining))
