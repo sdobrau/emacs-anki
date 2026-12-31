@@ -24,9 +24,9 @@
    (and deck (not (string-empty-p deck)))
    "EMACS_ANKI_TEST_DECK is not set")
   (setq emacs-anki-url url
-        emacs-anki-deck deck
-        emacs-anki-query "is:new"
-        emacs-anki-auto-refill nil
+        emacs-anki-deck nil
+        emacs-anki-query (format "deck:\"%s\"" deck)
+        emacs-anki-auto-refill t
         emacs-anki-render-images nil)
 
   (emacs-anki-integration--assert

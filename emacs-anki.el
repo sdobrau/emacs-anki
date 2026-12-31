@@ -88,6 +88,8 @@ Set this to t for Anki-like behavior where 1-4 are rejected until
 
 (defun emacs-anki--set-timer-interval (symbol value)
   "Set SYMBOL to VALUE and restart the timer when the mode is active."
+  (unless (and (numberp value) (> value 0))
+    (user-error "`%s' must be a positive number" symbol))
   (set-default symbol value)
   (when (and (boundp 'emacs-anki-timer-mode) emacs-anki-timer-mode)
     (emacs-anki--start-timer)))
@@ -155,9 +157,14 @@ click or select it before using the review keys."
 (defvar-local emacs-anki--media-dir nil
   "Anki's media directory, used to resolve relative image paths.")
 
-(defvar-local emacs-anki--skip-refill nil
-  "Non-nil when a card lookup failed during this session.
-Refilling would risk showing the same broken card forever.")
+(defvar-local emacs-anki--answered-ids nil
+  "Hash table of card IDs answered during this session.")
+
+(defvar-local emacs-anki--failed-ids nil
+  "Hash table of card IDs whose details could not be loaded.")
+
+(defvar-local emacs-anki--last-error nil
+  "Most recent error message to display in the review buffer.")
 
 (defvar emacs-anki--timer nil
   "Repeating timer used by `emacs-anki-timer-mode'.")
@@ -230,20 +237,26 @@ Refilling would risk showing the same broken card forever.")
 (defun emacs-anki--escape-search (string)
   "Escape STRING for use inside a quoted Anki search term."
   (mapconcat (lambda (char)
-               (if (memq char '(?\" ?\\))
-                   (concat "\\" (char-to-string char))
-                 (char-to-string char)))
+               (cond
+                ((memq char '(?\" ?\\))
+                 (concat "\\" (char-to-string char)))
+                ((or (< char 32) (= char 127))
+                 " ")
+                (t
+                 (char-to-string char))))
              (string-to-list string)
              ""))
 
 (defun emacs-anki--search-query ()
   "Return the Anki search query for this session."
-  (let ((query (string-trim (or emacs-anki-query ""))))
+  (let ((query (string-trim (or emacs-anki-query "")))
+        (deck (and (stringp emacs-anki-deck)
+                   (string-trim emacs-anki-deck))))
     (when (string-empty-p query)
       (emacs-anki--fail "`emacs-anki-query' is empty"))
-    (if (and emacs-anki-deck (not (string-empty-p emacs-anki-deck)))
+    (if (and deck (not (string-empty-p deck)))
         (format "deck:\"%s\" (%s)"
-                (emacs-anki--escape-search emacs-anki-deck)
+                (emacs-anki--escape-search deck)
                 query)
       query)))
 
@@ -319,11 +332,15 @@ Signal an error on a connection, HTTP, or API error."
           (file-name-as-directory (expand-file-name directory))))
     (error nil)))
 
-(defun emacs-anki--find-cards ()
-  "Return the card IDs matching the current search."
-  (let* ((params `((query . ,(emacs-anki--search-query))))
+(defun emacs-anki--find-cards-with-query (query)
+  "Return the card IDs matching QUERY."
+  (let* ((params `((query . ,query)))
          (cards (emacs-anki--request "findCards" params)))
     (seq-filter #'integerp (append cards nil))))
+
+(defun emacs-anki--find-cards ()
+  "Return the card IDs matching the current search."
+  (emacs-anki--find-cards-with-query (emacs-anki--search-query)))
 
 (defun emacs-anki--card-info (card-id)
   "Return AnkiConnect's record for CARD-ID."
@@ -334,10 +351,58 @@ Signal an error on a connection, HTTP, or API error."
       (emacs-anki--fail "Anki returned no information for card %s" card-id))
     card))
 
+(defun emacs-anki--card-due-now-p (card)
+  "Return non-nil when Anki considers CARD due now."
+  (let ((queue (alist-get 'queue card))
+        (due (alist-get 'due card)))
+    (cond
+     ((and (integerp queue) (memq queue '(1 3)) (numberp due))
+      (<= due (+ (float-time) 1)))
+     ((eql queue 0)
+      t)
+     (t nil))))
+
+(defun emacs-anki--filter-refill-cards (cards)
+  "Filter CARDS returned by a refill search.
+Skip cards that failed to load and cards already answered in this
+session unless Anki currently considers them due."
+  (let* ((failed emacs-anki--failed-ids)
+         (answered emacs-anki--answered-ids)
+         (unanswered
+          (seq-filter
+           (lambda (card-id)
+             (and (not (and (hash-table-p failed)
+                            (gethash card-id failed)))
+                  (not (and (hash-table-p answered)
+                            (gethash card-id answered)))))
+           cards))
+         (answered-candidates
+          (seq-filter
+           (lambda (card-id)
+             (and (not (and (hash-table-p failed)
+                            (gethash card-id failed)))
+                  (and (hash-table-p answered)
+                       (gethash card-id answered))))
+           cards)))
+    (append unanswered
+            (when answered-candidates
+              (condition-case nil
+                  (let* ((params `((cards . ,(vconcat answered-candidates))))
+                         (infos (emacs-anki--request "cardsInfo" params)))
+                    (seq-filter
+                     (lambda (card-id)
+                       (let ((card (seq-find
+                                    (lambda (info)
+                                      (eql (alist-get 'cardId info) card-id))
+                                    infos)))
+                         (and card (emacs-anki--card-due-now-p card))))
+                     answered-candidates))
+                (error nil))))))
+
 (defun emacs-anki--refill-queue ()
   "Replace the queue with newly due cards.
 Return non-nil when at least one card was found."
-  (let ((cards (emacs-anki--find-cards)))
+  (let ((cards (emacs-anki--filter-refill-cards (emacs-anki--find-cards))))
     (when cards
       (setq emacs-anki--queue cards
             emacs-anki--total (+ emacs-anki--reviewed (length cards)))
@@ -345,34 +410,42 @@ Return non-nil when at least one card was found."
 
 (defun emacs-anki--advance ()
   "Show the next card, or a completion message when the queue is empty."
-  (setq emacs-anki--answer-shown nil)
-  (if (not emacs-anki--queue)
-      (if (and emacs-anki-auto-refill
-               (not emacs-anki--skip-refill)
-               (> emacs-anki--reviewed 0)
-               (emacs-anki--refill-queue))
-          (emacs-anki--advance)
-        (setq emacs-anki--card nil)
-        (if (and emacs-anki--timer-review
-                 (emacs-anki--side-window-live-p))
-            (emacs-anki--close-side-window
-             (if (zerop emacs-anki--reviewed)
-                 "No cards due."
-               "Review finished."))
-          (emacs-anki--render)))
-    (let* ((card-id (pop emacs-anki--queue))
-           (card (condition-case err
-                     (emacs-anki--card-info card-id)
-                   (error
-                    (setq emacs-anki--skip-refill t)
-                    (message "Skipping card %s: %s"
-                             card-id (error-message-string err))
-                    nil))))
-      (if card
-          (progn
+  (setq emacs-anki--answer-shown nil
+        emacs-anki--last-error nil)
+  (let ((done nil))
+    (while (not done)
+      (if (not emacs-anki--queue)
+          (if (and emacs-anki-auto-refill
+                   (> emacs-anki--reviewed 0)
+                   (emacs-anki--refill-queue))
+              nil
+            (setq emacs-anki--card nil)
+            (if (and emacs-anki--timer-review
+                     (emacs-anki--side-window-live-p))
+                (emacs-anki--close-side-window
+                 (if (and (zerop emacs-anki--reviewed)
+                          (zerop (if (hash-table-p emacs-anki--failed-ids)
+                                     (hash-table-count emacs-anki--failed-ids)
+                                   0)))
+                     "No cards due."
+                   "Review finished."))
+              (emacs-anki--render))
+            (setq done t))
+        (let* ((card-id (pop emacs-anki--queue))
+               (card (condition-case err
+                         (emacs-anki--card-info card-id)
+                       (error
+                        (unless (hash-table-p emacs-anki--failed-ids)
+                          (setq emacs-anki--failed-ids
+                                (make-hash-table :test #'eql)))
+                        (puthash card-id t emacs-anki--failed-ids)
+                        (message "Skipping card %s: %s"
+                                 card-id (error-message-string err))
+                        nil))))
+          (when card
             (setq emacs-anki--card card)
-            (emacs-anki--render))
-        (emacs-anki--advance)))))
+            (emacs-anki--render)
+            (setq done t)))))))
 
 (defun emacs-anki--window-width ()
   "Return a sensible width for rendering card HTML."
@@ -455,6 +528,10 @@ Return non-nil when at least one card was found."
 (defun emacs-anki--insert-footer ()
   "Insert the footer with key hints."
   (insert "\n")
+  (when emacs-anki--last-error
+    (insert (propertize (format "Error: %s" emacs-anki--last-error)
+                        'face 'emacs-anki-error-face)
+            "\n"))
   (when (and emacs-anki--card
              (or emacs-anki--answer-shown
                  (not emacs-anki-require-answer-reveal)))
@@ -486,30 +563,49 @@ Return non-nil when at least one card was found."
 
 (defun emacs-anki--insert-completion ()
   "Insert a message explaining why there is no card to show."
-  (if (and (zerop emacs-anki--total) (zerop emacs-anki--reviewed))
-      (progn
-        (insert (propertize "No cards match the current search."
-                            'face 'emacs-anki-title-face)
-                "\n\n")
-        (insert "Query: "
-                (propertize (condition-case nil
-                                (emacs-anki--search-query)
-                              (error "<invalid>"))
-                            'face 'emacs-anki-meta-face)
-                "\n\n"
-                "Change `emacs-anki-deck' or `emacs-anki-query', "
-                "then press g to try again.\n"))
-    (insert (propertize
-             (format "Review complete. %d card%s reviewed."
-                     emacs-anki--reviewed
-                     (if (= emacs-anki--reviewed 1) "" "s"))
-             'face 'emacs-anki-title-face)
-            "\n\n"
-            "Press g to look for more due cards.\n")))
+  (let ((failed (if (hash-table-p emacs-anki--failed-ids)
+                    (hash-table-count emacs-anki--failed-ids)
+                  0)))
+    (cond
+     ((and (zerop emacs-anki--reviewed) (> failed 0))
+      (insert (propertize
+               (format "Could not load %d card%s from the current search."
+                       failed (if (= failed 1) "" "s"))
+               'face 'emacs-anki-error-face)
+              "\n\n"
+              "Press g to retry, or change `emacs-anki-deck' or "
+              "`emacs-anki-query'.\n"))
+     ((and (zerop emacs-anki--total) (zerop emacs-anki--reviewed))
+      (insert (propertize "No cards match the current search."
+                          'face 'emacs-anki-title-face)
+              "\n\n")
+      (insert "Query: "
+              (propertize (condition-case nil
+                              (emacs-anki--search-query)
+                            (error "<invalid>"))
+                          'face 'emacs-anki-meta-face)
+              "\n\n"
+              "Change `emacs-anki-deck' or `emacs-anki-query', "
+              "then press g to try again.\n"))
+     (t
+      (insert (propertize
+               (format "Review complete. %d card%s reviewed."
+                       emacs-anki--reviewed
+                       (if (= emacs-anki--reviewed 1) "" "s"))
+               'face 'emacs-anki-title-face)
+              "\n\n")
+      (when (> failed 0)
+        (insert (format "Skipped %d card%s that could not be loaded.\n\n"
+                        failed (if (= failed 1) "" "s"))))
+      (insert "Press g to look for more due cards.\n")))))
 
-(defun emacs-anki--render ()
-  "Redraw the review buffer from the current state."
-  (let ((inhibit-read-only t))
+(defun emacs-anki--render (&optional preserve-position)
+  "Redraw the review buffer from the current state.
+When PRESERVE-POSITION is non-nil, keep point and window start."
+  (let* ((position (point))
+         (window (get-buffer-window (current-buffer)))
+         (start (and window (window-start window)))
+         (inhibit-read-only t))
     (erase-buffer)
     (emacs-anki--insert-header)
     (if (not emacs-anki--card)
@@ -528,8 +624,12 @@ Return non-nil when at least one card was found."
                 " show answer\n")))
     (emacs-anki--insert-footer)
     (setq buffer-read-only t)
-    (goto-char (point-min))
-    (emacs-anki--refit-review-side-window)))
+    (goto-char (if preserve-position
+                   (min position (point-max))
+                 (point-min)))
+    (emacs-anki--refit-review-side-window)
+    (when (and preserve-position window (window-live-p window))
+      (set-window-start window (min (or start (point-min)) (point-max)) t))))
 
 (defun emacs-anki--show-loading ()
   "Show a loading message in the review buffer."
@@ -562,7 +662,9 @@ Return non-nil when at least one card was found."
         emacs-anki--total 0
         emacs-anki--answer-shown nil
         emacs-anki--media-dir nil
-        emacs-anki--skip-refill nil)
+        emacs-anki--answered-ids (make-hash-table :test #'eql)
+        emacs-anki--failed-ids (make-hash-table :test #'eql)
+        emacs-anki--last-error nil)
   (setq emacs-anki--queue (emacs-anki--find-cards)
         emacs-anki--total (length emacs-anki--queue)
         emacs-anki--media-dir (emacs-anki--media-directory))
@@ -571,10 +673,13 @@ Return non-nil when at least one card was found."
 (defun emacs-anki--read-deck ()
   "Prompt for a deck name, returning nil for all decks."
   (let* ((decks (emacs-anki--request "deckNames"))
-         (choice (completing-read "Deck (RET for all): "
-                                  decks nil nil nil nil
-                                  (or emacs-anki-deck ""))))
-    (unless (string-empty-p choice)
+         (prompt (if (and (stringp emacs-anki-deck)
+                          (not (string-empty-p emacs-anki-deck)))
+                     (format "Deck (RET for all; current %s): "
+                             emacs-anki-deck)
+                   "Deck (RET for all): "))
+         (choice (completing-read prompt decks nil nil)))
+    (unless (or (null choice) (string-empty-p choice))
       choice)))
 
 ;;;###autoload
@@ -747,18 +852,35 @@ called."
   (interactive)
   (cond
    ((emacs-anki--side-window-live-p)
-    (emacs-anki--close-side-window "Review dismissed."))
+    (emacs-anki--close-side-window)
+    (emacs-anki--close-other-review-windows)
+    (message "Anki review dismissed"))
    ((emacs-anki--review-window)
-    (let ((window (emacs-anki--review-window)))
-      (with-selected-window window
-        (quit-window))
-      (message "Anki review dismissed")))
+    (emacs-anki--close-other-review-windows)
+    (message "Anki review dismissed"))
    (t
     (message "No Anki review is open"))))
 
+(defun emacs-anki--close-other-review-windows ()
+  "Close all remaining windows showing the review buffer."
+  (let ((buffer (get-buffer emacs-anki--buffer-name)))
+    (when buffer
+      (dolist (window (get-buffer-window-list buffer nil t))
+        (when (window-live-p window)
+          (if (window-parameter window 'window-side)
+              (condition-case nil
+                  (delete-window window)
+                (error
+                 (when (window-live-p window)
+                   (quit-window nil window))))
+            (quit-window nil window)))))))
+
 (defun emacs-anki--interval-seconds ()
-  "Return the timer interval in seconds, with a one-second floor."
-  (max 1 (round (* 60 (float emacs-anki-timer-interval)))))
+  "Return the timer interval in seconds."
+  (let ((minutes emacs-anki-timer-interval))
+    (unless (and (numberp minutes) (> minutes 0))
+      (user-error "`emacs-anki-timer-interval' must be a positive number"))
+    (max 1 (round (* 60 (float minutes))))))
 
 (defun emacs-anki--start-timer ()
   "Start or restart the periodic review timer."
@@ -811,11 +933,16 @@ With a prefix argument, prompt for DECK instead of using
 `emacs-anki-deck'.  With no prefix argument, use
 `emacs-anki-deck', or review all decks when it is nil."
   (interactive
-   (list (when current-prefix-arg (emacs-anki--read-deck))))
+   (list (when current-prefix-arg
+           (or (emacs-anki--read-deck) ""))))
   (when (emacs-anki--side-window-live-p)
     (emacs-anki--close-side-window))
   (setq emacs-anki--timer-review nil)
-  (let ((emacs-anki-deck (or deck emacs-anki-deck))
+  (let ((emacs-anki-deck (cond ((null deck) emacs-anki-deck)
+                               ((and (stringp deck)
+                                     (string-empty-p deck))
+                                nil)
+                               (t deck)))
         (buffer (get-buffer-create emacs-anki--buffer-name)))
     (with-current-buffer buffer
       (unless (derived-mode-p 'emacs-anki-review-mode)
@@ -855,8 +982,9 @@ With a prefix argument, prompt for DECK instead of using
     (unless emacs-anki--card
       (user-error "There is no current card"))
     (unless emacs-anki--answer-shown
-      (setq emacs-anki--answer-shown t)
-      (emacs-anki--render)
+      (setq emacs-anki--answer-shown t
+            emacs-anki--last-error nil)
+      (emacs-anki--render t)
       (message "1 Again, 2 Hard, 3 Good, 4 Easy"))))
 
 (defun emacs-anki--submit (ease)
@@ -874,9 +1002,13 @@ EASE is 1 (Again), 2 (Hard), 3 (Good), or 4 (Easy)."
     (unless (and (consp result) (eq (car result) t))
       (emacs-anki--fail
        "Anki refused the answer (the card may be suspended, buried, or open in Anki's reviewer)"))
+    (unless (hash-table-p emacs-anki--answered-ids)
+      (setq emacs-anki--answered-ids (make-hash-table :test #'eql)))
+    (puthash card-id t emacs-anki--answered-ids)
     (setq emacs-anki--reviewed (1+ emacs-anki--reviewed)
           emacs-anki--card nil
-          emacs-anki--answer-shown nil)
+          emacs-anki--answer-shown nil
+          emacs-anki--last-error nil)
     (if (and emacs-anki--timer-review
              emacs-anki-close-after-timer-review
              (emacs-anki--side-window-live-p))
@@ -894,7 +1026,10 @@ EASE is 1 (Again), 2 (Hard), 3 (Good), or 4 (Easy)."
     (condition-case err
         (emacs-anki--submit ease)
       (error
-       (message "Anki review: %s" (error-message-string err))))))
+       (let ((message (error-message-string err)))
+         (setq emacs-anki--last-error message)
+         (emacs-anki--render t)
+         (message "Anki review: %s" message))))))
 
 (defun emacs-anki-again ()
   "Rate the current card Again."

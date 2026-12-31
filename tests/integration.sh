@@ -92,8 +92,8 @@ else
   echo "integration test: using existing AnkiConnect at $URL"
 fi
 
-"$PYTHON" tests/integration/anki_harness.py seed "$URL" "$DECK"
 SEEDED=1
+"$PYTHON" tests/integration/anki_harness.py seed "$URL" "$DECK"
 
 EMACS_ANKI_TEST_URL="$URL" \
 EMACS_ANKI_TEST_DECK="$DECK" \
