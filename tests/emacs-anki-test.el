@@ -207,12 +207,6 @@
   (let ((emacs-anki-side-window-side 'diagonal))
     (should (eq (alist-get 'side (emacs-anki--side-window-action)) 'right))))
 
-(ert-deftest emacs-anki-test-old-side-option-alias ()
-  "The old `emacs-anki-side' name controls the review popup side."
-  (let ((emacs-anki-side 'bottom))
-    (should (eq emacs-anki-side-window-side 'bottom))
-    (should (eq (alist-get 'side (emacs-anki--side-window-action)) 'bottom))))
-
 (ert-deftest emacs-anki-test-timer-mode-starts-and-stops ()
   "Enabling the timer mode starts the timer, disabling stops it."
   (let ((started 0)
@@ -336,22 +330,11 @@
         (should (equal closed "No cards due."))
         (should (= emacs-anki--reviewed 0))))))
 
-(ert-deftest emacs-anki-test-compatibility-aliases ()
-  "Legacy alt names continue to point at the canonical implementation."
-  (should (eq (indirect-function 'emacs-anki-mode)
-              (indirect-function 'emacs-anki-timer-mode)))
-  (should (eq (indirect-function 'emacs-anki-review-now)
-              (indirect-function 'emacs-anki-now)))
-  (let ((emacs-anki-interval 9))
-    (should (= emacs-anki-timer-interval 9))))
-
-
-(ert-deftest emacs-anki-test-emacs-anki-shim ()
-  "The package provides its canonical feature and review mode."
+(ert-deftest emacs-anki-test-package-feature ()
+  "The package provides its feature and public modes."
   (require 'emacs-anki)
   (should (featurep 'emacs-anki))
-  (should (eq (indirect-variable 'emacs-anki-mode)
-              (indirect-variable 'emacs-anki-timer-mode)))
+  (should (fboundp 'emacs-anki-timer-mode))
   (should (fboundp 'emacs-anki-review-mode)))
 
 

@@ -13,8 +13,7 @@
 ;;; Commentary:
 
 ;; A self-contained Anki review package that talks to AnkiConnect directly.
-;; It includes the review buffer, the periodic side-window timer, the old
-;; option/command aliases, and no Python helper.
+;; It includes the review buffer and the periodic side-window timer.
 ;;
 ;; Install AnkiConnect in Anki, then:
 ;;
@@ -41,37 +40,6 @@
   "Review Anki cards from Emacs with AnkiConnect."
   :group 'tools
   :prefix "emacs-anki-")
-
-;; Keep the older option names working.  These aliases are declared before the
-;; real variables so the byte compiler sees their relationship.
-(defvaralias 'emacs-anki-key 'emacs-anki-api-key)
-(defvaralias 'emacs-anki-connect-timeout 'emacs-anki-timeout)
-(defvaralias 'emacs-anki-interval 'emacs-anki-timer-interval)
-(defvaralias 'emacs-anki-frame-width 'emacs-anki-side-window-width)
-(defvaralias 'emacs-anki-side 'emacs-anki-side-window-side)
-(defvaralias 'emacs-anki-frame-max-height 'emacs-anki-side-window-height)
-(defvaralias 'emacs-anki-mode 'emacs-anki-timer-mode)
-
-;; The old Python bridge settings are kept as inert variables so existing
-;; configurations do not fail with `void-variable'.  The review library talks
-;; to AnkiConnect directly and does not manage audio or child frames.
-(defvar emacs-anki-python-file nil
-  "Obsolete.  `emacs-anki' talks to AnkiConnect without a Python helper.")
-(defvar emacs-anki-python-command "python3"
-  "Obsolete.  `emacs-anki' talks to AnkiConnect without a Python helper.")
-(defvar emacs-anki-mute-audio nil
-  "Obsolete.  Audio is controlled by Anki, not by this package.")
-(defvar emacs-anki-frame-min-height nil
-  "Obsolete.  Side windows are sized by `emacs-anki-side-window-height'.")
-(defvar emacs-anki-close-on-focus-loss nil
-  "Obsolete.  Reviews are closed explicitly or by the timer policy.")
-(make-obsolete-variable 'emacs-anki-python-file
-                        "emacs-anki needs no Python helper" "1.0.0")
-(make-obsolete-variable 'emacs-anki-python-command
-                        "emacs-anki needs no Python helper" "1.0.0")
-(make-obsolete-variable 'emacs-anki-mute-audio
-                        "emacs-anki does not change Anki's audio settings"
-                        "1.0.0")
 
 (defcustom emacs-anki-url "http://127.0.0.1:8765"
   "Base URL of the AnkiConnect HTTP endpoint."
@@ -973,9 +941,6 @@ EASE is 1 (Again), 2 (Hard), 3 (Good), or 4 (Easy)."
   (setq-local cursor-type nil)
   (visual-line-mode 1)
   (setq buffer-read-only t))
-
-(defalias 'emacs-anki-mode #'emacs-anki-timer-mode)
-(defalias 'emacs-anki-review-now #'emacs-anki-now)
 
 (provide 'emacs-anki)
 ;;; emacs-anki.el ends here

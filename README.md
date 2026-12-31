@@ -6,8 +6,8 @@ Emacs's built-in `shr`, submits ratings straight to Anki's scheduler, and can
 pop up a review on a timer.
 
 Everything lives in [`emacs-anki.el`](emacs-anki.el): the review buffer, the
-timer/side-window UI, and legacy aliases for older configurations.  There is
-no Python helper and no separate library checkout.
+timer/side-window UI, and the AnkiConnect client.  There is no Python helper
+and no separate library checkout.
 
 ## Requirements
 
@@ -31,7 +31,6 @@ Put this directory on `load-path` and require the package:
 (setq emacs-anki-timer-interval 15)    ; minutes
 
 (emacs-anki-timer-mode 1)              ; periodic popups
-;; or: (emacs-anki-mode 1)             ; shorter compatibility alias
 ```
 
 The first timer popup appears after `emacs-anki-timer-interval` minutes.  Use
@@ -100,14 +99,11 @@ default), `left`, `top`, or `bottom`:
 
 Left and right side windows use `emacs-anki-side-window-width`; top and bottom
 side windows are fitted to their contents up to
-`emacs-anki-side-window-height`.  `emacs-anki-side`,
-`emacs-anki-frame-width`, and `emacs-anki-frame-max-height` remain as legacy
-aliases.
+`emacs-anki-side-window-height`.
 
 ## Options
 
-The canonical options use the `emacs-anki-` prefix.  Older aliases remain
-available for existing configurations.
+The options use the `emacs-anki-` prefix.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -127,33 +123,10 @@ available for existing configurations.
 | `emacs-anki-focus-on-popup` | `t` | Select the popup automatically |
 | `emacs-anki-skip-during-minibuffer` | `t` | Do not pop up while the minibuffer is active |
 
-Legacy option aliases:
-
-| Legacy alias | Canonical option |
-| --- | --- |
-| `emacs-anki-interval` | `emacs-anki-timer-interval` |
-| `emacs-anki-side` | `emacs-anki-side-window-side` |
-| `emacs-anki-frame-width` | `emacs-anki-side-window-width` |
-| `emacs-anki-frame-max-height` | `emacs-anki-side-window-height` |
-| `emacs-anki-key` | `emacs-anki-api-key` |
-| `emacs-anki-connect-timeout` | `emacs-anki-timeout` |
-
-Legacy command aliases:
-
-- `emacs-anki-mode` → `emacs-anki-timer-mode`
-- `emacs-anki-review-now` → `emacs-anki-now`
-
 ## Migrating from the old Python bridge
 
 The old `emacs_anki.py` helper, its process management, queue, child frame,
-and renderer have been removed.  `emacs-anki.el` calls AnkiConnect directly,
-so the following old settings are now inert:
-
-- `emacs-anki-python-file`
-- `emacs-anki-python-command`
-- `emacs-anki-mute-audio`
-- `emacs-anki-frame-min-height`
-- `emacs-anki-close-on-focus-loss`
+and renderer have been removed.  `emacs-anki.el` calls AnkiConnect directly.
 
 ## How it works
 
