@@ -27,7 +27,7 @@ Put this directory on `load-path` and require the package:
 (add-to-list 'load-path "~/.emacs.d/lib/emacs-anki")
 (require 'emacs-anki)
 
-(setq emacs-anki-deck "Japanese")      ; nil reviews all decks
+(setq emacs-anki-deck "Default")       ; nil reviews all decks
 (setq emacs-anki-timer-interval 15)    ; minutes
 
 (emacs-anki-timer-mode 1)              ; periodic popups
@@ -43,7 +43,7 @@ With `use-package`:
 (use-package emacs-anki
   :load-path "~/.emacs.d/lib/emacs-anki"
   :custom
-  (emacs-anki-deck "Japanese")
+  (emacs-anki-deck "Default")
   (emacs-anki-timer-interval 15)
   :bind (("C-c a r" . emacs-anki-now)
          ("C-c a s" . emacs-anki-start))
@@ -123,35 +123,7 @@ The options use the `emacs-anki-` prefix.
 | `emacs-anki-focus-on-popup` | `t` | Select the popup automatically |
 | `emacs-anki-skip-during-minibuffer` | `t` | Do not pop up while the minibuffer is active |
 
-## Migrating from the old Python bridge
-
-The old `emacs_anki.py` helper, its process management, queue, child frame,
-and renderer have been removed.  `emacs-anki.el` calls AnkiConnect directly.
-
-## How it works
-
-`emacs-anki.el` calls the AnkiConnect legacy API:
-
-- `findCards` builds the queue from `emacs-anki-query` (prefixed with
-  `deck:"..."` when a deck is configured).
-- `cardsInfo` fetches the rendered question and answer for the current card.
-- `answerCards` submits the rating to Anki's native scheduler.
-- `getMediaDirPath` lets Emacs resolve relative image paths from Anki's media
-  folder.
-
-HTML is rendered with Emacs's built-in `shr`; most basic formatting, images,
-and cloze styling work, but this is not a pixel-perfect AnkiWeb/Anki Desktop
-renderer.  Audio tags such as `[sound:file.mp3]` are shown as text rather than
-played.
-
-The package does not open Anki's reviewer window, so it will not disturb what
-Anki is showing.  Keep Anki's own reviewer window closed while using this
-package; `answerCards` will refuse a card that is currently open there.
-
-AnkiConnect requests are synchronous.  If Anki is unresponsive, Emacs waits up
-to `emacs-anki-timeout` seconds for the request to finish.
-
-## Development
+## Tests
 
 ```sh
 make test

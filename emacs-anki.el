@@ -18,7 +18,7 @@
 ;; Install AnkiConnect in Anki, then:
 ;;
 ;;   (require 'emacs-anki)
-;;   (setq emacs-anki-deck "Japanese")   ; optional; nil reviews all decks
+;;   (setq emacs-anki-deck "Default")    ; optional; nil reviews all decks
 ;;   (emacs-anki-timer-mode 1)           ; pop up every interval
 ;;   M-x emacs-anki-now                  ; pop up immediately
 ;;   M-x emacs-anki-start                ; full dedicated review buffer
