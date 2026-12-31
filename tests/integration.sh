@@ -69,10 +69,7 @@ if [ -z "${EMACS_ANKI_TEST_URL:-}" ]; then
 
   "$PYTHON" tests/integration/anki_harness.py prepare "$TEMP_BASE" "$PORT"
 
-  RUNNER=()
-  if command -v xvfb-run >/dev/null 2>&1; then
-    RUNNER=(xvfb-run -a)
-  elif [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+  if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
     export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"
   fi
 
@@ -82,7 +79,7 @@ if [ -z "${EMACS_ANKI_TEST_URL:-}" ]; then
     LIBGL_ALWAYS_SOFTWARE=1 \
     QTWEBENGINE_DISABLE_SANDBOX=1 \
     QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}" \
-    "${RUNNER[@]}" anki -b "$TEMP_BASE" -p Test \
+    anki -b "$TEMP_BASE" -p Test \
     >"$TEMP_BASE/anki.log" 2>&1 &
   ANKI_PID=$!
 

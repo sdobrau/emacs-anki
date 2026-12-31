@@ -15,10 +15,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Emacs and X virtual framebuffer
+      - name: Install Emacs and Qt runtime libraries
         run: |
           sudo apt-get update
-          packages="emacs-nox xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1 libgl1 libnss3 libgbm1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2"
+          packages="emacs-nox libxcb-cursor0 libxkbcommon-x11-0 libegl1 libgl1 libnss3 libgbm1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2"
           if apt-cache show libasound2t64 >/dev/null 2>&1; then
             packages="$packages libasound2t64"
           else
